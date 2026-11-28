@@ -35,8 +35,14 @@ export function openLiveDesktop({ binary, prefix, id, env, port, signal }) {
     }
     return done
   }
-  child.once('close', close)
-  child.once('error', close)
+  child.once('close', (code, exitSignal) => {
+    if (!closed && code !== 0) console.warn('Private desktop stream exited:', code ?? exitSignal)
+    void close()
+  })
+  child.once('error', error => {
+    if (!closed) console.warn('Could not start private desktop stream:', error.code ?? error.name)
+    void close()
+  })
   child.stdin.on('error', close)
   port.once('close', close)
   signal.addEventListener('abort', close, { once: true })
@@ -47,8 +53,8 @@ export function openLiveDesktop({ binary, prefix, id, env, port, signal }) {
         reading = true
         const next = await output.next()
         reading = false
-        if (next.done) void close()
-        else if (!closed) port.postMessage(Uint8Array.from(next.value))
+        if (next.done) return // The child close event records its exit before closing the port.
+        if (!closed) port.postMessage(Uint8Array.from(next.value))
       } else if (data instanceof Uint8Array && data.length > 0 && data.length <= 64 * 1024 && child.stdin.writableLength < 256 * 1024) {
         child.stdin.write(data)
       } else void close()

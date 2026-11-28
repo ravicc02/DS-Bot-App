@@ -178,7 +178,8 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
 
   if (!bridge) return null
   const desktopPlace = PLACES.find(item => item.target && item.target === state.target)
-  const activePlace = !desktopPlace ? 'off' : place === 'auto' && desktopPlace.id === 'private' ? 'auto' : desktopPlace.id
+  const activePlace = desktopPlace ? (place === 'auto' && desktopPlace.id === 'private' ? 'auto' : desktopPlace.id)
+    : place === 'off' ? 'off' : 'auto'
   const targetLabel = desktopPlace && t(group ? 'Shared group desktop' : desktopPlace.label)
   const live = state.target === 'private-desktop' && state.status === 'user' && typeof bridge.live === 'function'
   const busy = Boolean(pending)
@@ -217,7 +218,7 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
     if (next === 'off') {
       void run('off', async current => {
         await call('computer-stop', { subject })
-        if (current()) { show({}); setPlace(null) }
+        if (current()) { show({}); setPlace('off') }
       })
     } else if (next === 'local') {
       void run('start', current => choose('local-desktop', 'local', current))

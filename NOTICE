@@ -153,10 +153,13 @@ their ideas; it does not contain their code.
     records with the same steps (record, resample to 16 kHz mono, PCM16 WAV)
     before it calls the plugin's speech service.
 
-The Windows x64 desktop distribution includes Cua Driver 0.45.4 and the
-Cua Driver 0.37.0 Linux wheel from Cua AI, Inc.
+The Windows x64 desktop distribution includes Cua Driver 0.45.4 and
+the Cua Driver 0.37.0 Linux wheel from Cua AI, Inc.
 (https://github.com/trycua/cua), MIT. The license is included in the computer
-resources. The shared Linux desktop is built locally from a pinned TryCua
+resources. The bundled WSL root filesystem uses the Ubuntu 24.04 base and
+adapts Cua 0.31.5 WSL guest setup (cua-vmm/src/managed_wsl.rs), MIT. Ubuntu
+and guest engine package notices are retained in /usr/share/doc.
+The shared Linux desktop is built locally from a pinned TryCua
 XFCE image and retains the packages and notices from that image. The private
 desktop image installs Debian's fonts-noto-cjk package, SIL Open Font License
 1.1. Its copyright and license are retained at

@@ -133,9 +133,14 @@ jobs:
           path: out/android-${{ matrix.label }}/
           if-no-files-found: error
 
-  desktop-windows:
+  desktop-image:
     if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-r')
     needs: validate
+    uses: ./.github/workflows/desktop-image.yml
+
+  desktop-windows:
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-r')
+    needs: [validate, desktop-image]
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -148,6 +153,10 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --no-fund --no-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsbot-cua-image
+          path: app/build/desktop-image
       - run: npm run dist
       - run: node scripts/check-packed.mjs
       - uses: actions/upload-artifact@v4

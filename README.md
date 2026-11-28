@@ -100,6 +100,8 @@ npm ci
 npm start
 ```
 
+On Windows x64, open **Settings → Computer and browser** to set up a private desktop. DS Bot App includes the Cua runtime and desktop image. The PC needs WSL 2 with virtualization enabled.
+
 Build an installer with `npm run dist` on the matching target OS. macOS packages are not notarized. Desktop updater metadata is published only with a plain `vX.Y.Z` release; `-rN` revisions remain for plugin and Android assets, so a desktop update requires the next semantic version.
 
 ## Development

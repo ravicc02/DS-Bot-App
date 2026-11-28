@@ -1,4 +1,4 @@
-import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { computerError } from './computer-error.js'
 import { writeClipboard } from './dsh-primitives.js'
 import { CheckIcon, CloseIcon } from './icons.js'
@@ -6,6 +6,7 @@ import { Segmented, useLinger } from './motion.js'
 import { t } from './i18n.js'
 
 const installCommands = {
+  'cua-wsl': 'wsl --install --no-distribution',
   docker: 'winget install --exact --id Docker.DockerDesktop',
   podman: 'winget install --exact --id RedHat.Podman-Desktop',
 }
@@ -18,9 +19,11 @@ const OPERATION_PROGRESS = {
 const PHASES = {
   'preparing-desktop': 'Preparing the private desktop…', 'restarting-desktop': 'Restarting the private desktop…',
   'checking-runtime': 'Checking desktop runtime…', 'initializing-runtime': 'Initializing the Podman machine…',
-  'starting-runtime': 'Starting the Podman machine…', 'waiting-runtime': 'Waiting for the desktop service…',
+  'checking-cua-runtime-archive': 'Checking the bundled desktop runtime…', 'importing-cua-runtime': 'Importing the bundled desktop runtime…',
+  'starting-cua-runtime': 'Starting the desktop service…', 'starting-runtime': 'Starting the Podman machine…', 'waiting-runtime': 'Waiting for the desktop service…',
   'enabling-runtime-limits': 'Enabling desktop resource limits…',
-  'building-image': 'Building desktop image…',
+  'building-image': 'Building desktop image…', 'checking-image-archive': 'Checking the bundled desktop image…',
+  'importing-image': 'Importing desktop image…',
   'downloading-image': 'Downloading desktop image…', 'checking-image': 'Verifying desktop image…',
   'checking-container': 'Checking desktop instance…', 'creating-container': 'Creating desktop instance…',
   'updating-resources': 'Applying desktop resource limits…',
@@ -28,20 +31,26 @@ const PHASES = {
   'connecting-driver': 'Connecting to the desktop…', 'capturing-frame': 'Getting the first frame…',
 }
 
-function SetupDialog({ close, leaving, returnFocus, steps, managing, details, toggleDetails, check, busy, feedback, continueSetup, children }) {
+function SetupDialog({ close, leaving, steps, managing, details, toggleDetails, check, busy, feedback, continueSetup, trigger, children }) {
   const dialog = useRef(null)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = dialog.current
     node.showModal()
     return () => {
       node.close()
-      returnFocus.current?.focus()
+      // The closing animation makes the focused dialog content inert before it unmounts.
+      queueMicrotask(() => trigger.current?.focus({ preventScroll: true }))
     }
-  }, [returnFocus])
+  }, [trigger])
   return h('dialog', {
     className: 'bt-computer-setup', ref: dialog, 'data-leaving': leaving || undefined,
     'aria-labelledby': 'bt-computer-setup-title', 'data-managing': managing || undefined,
-    onKeyDown: event => { if (event.key === 'Escape') event.stopPropagation() },
+    onKeyDown: event => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    },
     onCancel: event => { event.preventDefault(); close() },
   }, h('div', { className: 'bt-computer-setup-layout', inert: leaving || undefined },
     h('header', null,
@@ -88,7 +97,6 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const [details, setDetails] = useState(false)
   const setupButton = useRef(null)
   const [shown, leaving] = useLinger(open, 160)
-
   useEffect(() => {
     if (!bridge?.settings) return undefined
     let active = true
@@ -141,6 +149,18 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
     return () => clearInterval(timer)
   }, [busy, awaitingConfirmation])
 
+  useEffect(() => {
+    if (!setupFrame || !bridge?.settings) return undefined
+    let active = true
+    void bridge.settings('inventory', JSON.parse(botIds)).then(result => {
+      if (!active) return
+      setInstances(result)
+      setInventoryError('')
+      if (!result.some(instance => instance.id === setupFrame.id && instance.running)) setSetupFrame(null)
+    }, failure => { if (active) setInventoryError(computerError(failure)) })
+    return () => { active = false }
+  }, [bridge, botIds, setupFrame])
+
   if (!bridge?.settings) return null
   async function run(op, action, success) {
     if (operation.current) return
@@ -155,9 +175,6 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
     try {
       if (await action(id) && success) setNotice(success)
     } catch (failure) {
-      if (op !== 'check') {
-        try { await recheck() } catch { /* Keep the original error. */ }
-      }
       setError(computerError(failure))
     } finally {
       operation.current = null
@@ -170,7 +187,10 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
     setInstances(result.instances)
     setInventoryError(result.inventoryError ?? '')
     if (result.stage !== 'prepared') setOpen(mode => mode === 'manage' ? 'setup' : mode)
-    setSetupFrame(frame => frame && result.instances?.some(instance => instance.id === frame.id && instance.running) ? frame : null)
+    setSetupFrame(frame => {
+      if (result.stage !== 'prepared' || (result.instances && !result.instances.some(instance => instance.id === frame?.id && instance.running))) return null
+      return frame
+    })
   }
   async function recheck() {
     applyStatus(await readStatus(bridge, botIds))
@@ -194,7 +214,9 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const running = instances?.filter(instance => instance.running).length
   const prepared = stage === 'prepared'
   const podman = settings?.runtime === 'podman'
-  const installCommand = podman ? installCommands.podman : installCommands.docker
+  const bundled = settings?.runtime === 'cua-wsl'
+  const installCommand = installCommands[settings?.runtime]
+  const trackStartup = bundled || podman
   const startRuntime = () => void run('start', async id => { await bridge.settings('start', null, id); return recheck() })
   const perBot = settings?.privateMode === 'per-bot'
   const pooled = settings?.privateMode === 'pool'
@@ -245,12 +267,9 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   }
   function createDesktop() {
     void run('create', async id => {
-      const image = await bridge.settings('start-instance', setupOperator, id)
-      const result = await readStatus(bridge, botIds)
-      applyStatus(result)
-      const instance = result.instances?.find(instance => matchesSetup(instance) && instance.running)
-      if (!instance) throw new Error('The private desktop is stopped.')
-      setSetupFrame({ id: instance.id, image, label: setupLabel })
+      const desktop = await bridge.settings('start-instance', setupOperator, id)
+      if (!desktop) return false
+      setSetupFrame({ id: desktop.id, image: desktop.image, label: setupLabel })
       return true
     })
   }
@@ -292,29 +311,29 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const invalid = idle === '' || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > 1440
 
   const setupInstance = instances?.find(matchesSetup)
-  const setupReady = prepared && Boolean(setupInstance?.running && setupFrame?.id === setupInstance.id)
+  const setupReady = prepared && Boolean(setupFrame)
   const progressView = fallback => {
     if (awaitingConfirmation) return h('div', { className: 'bt-computer-progress' },
       h('div', { role: 'status' }, t('Waiting for confirmation…')))
     const label = t(PHASES[progress?.phase] ?? fallback)
     const { step, total } = progress?.detail ?? {}
     return h('div', { className: 'bt-computer-progress' },
-      h('div', { role: 'status' }, label, step && total ? ` ${step}/${total}` : ''),
+      h('div', { role: 'status' }, label, step && total ? (['checking-cua-runtime-archive', 'checking-image-archive', 'importing-image'].includes(progress?.phase) ? ` ${step}%` : ` ${step}/${total}`) : ''),
       h('time', null, `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`),
       h('progress', { 'aria-label': label, ...(step && total ? { value: step, max: total } : {}) }))
   }
   const canManage = prepared && Boolean(instances?.length)
   const steps = [
-    { label: 'Install the desktop runtime', done: runtimeInstalled,
-      action: stage === 'install' && settings ? button(podman ? 'Podman installation guide' : 'Docker Desktop installation guide',
+    { label: bundled ? 'Enable WSL 2' : 'Install the desktop runtime', done: runtimeInstalled,
+      action: stage === 'install' && settings ? button(bundled ? 'WSL 2 setup guide' : podman ? 'Podman installation guide' : 'Docker Desktop installation guide',
         () => void run('install', () => bridge.settings('install'))) : null,
-      hint: stage === 'install' && settings ? (podman ? 'Install Podman Desktop with the WSL 2 backend, then return here.'
+      hint: stage === 'install' && settings ? (bundled ? 'Enable WSL 2, restart your computer, then check again.' : podman ? 'Install Podman Desktop with the WSL 2 backend, then return here.'
         : 'Install Docker Desktop with the WSL 2 backend, then return here.') : undefined },
     { label: 'Start the desktop runtime', done: runtimeRunning,
-      action: stage === 'start' && settings ? button(podman ? 'Start Podman machine' : 'Open Docker Desktop', startRuntime) : null,
-      hint: stage === 'start' && settings ? (podman ? 'The first start may download the WSL 2 environment.'
+      action: stage === 'start' && settings ? button(bundled ? 'Start desktop runtime' : podman ? 'Start Podman machine' : 'Open Docker Desktop', startRuntime) : null,
+      hint: stage === 'start' && settings ? (trackStartup ? (bundled ? 'The first start imports the bundled desktop runtime.' : 'The first start may download the WSL 2 environment.')
         : 'Finish Docker Desktop setup and wait for the Linux engine.') : undefined,
-      extra: busy === 'start' && podman ? progressView('Checking desktop runtime…') : null },
+      extra: busy === 'start' && trackStartup ? progressView('Checking desktop runtime…') : null },
     { label: 'Desktop preparation', done: prepared,
       action: runtimeRunning && !prepared && busy !== 'prepare'
         ? button(stage === 'rebuild' ? 'Rebuild desktop' : 'Prepare desktop', () => prepare(stage === 'rebuild')) : null,
@@ -326,7 +345,7 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
         button(setupInstance?.id ? 'Start desktop' : 'Create desktop', createDesktop, !!busy || (perBot && !startupBot))) : null,
       extra: busy === 'create' ? progressView(OPERATION_PROGRESS.create) : setupReady ? previewImage(setupFrame) : null },
   ]
-  const progressOutsideSteps = busy && (busy !== 'start' || podman) ? OPERATION_PROGRESS[busy] : undefined
+  const progressOutsideSteps = busy && (busy !== 'start' || trackStartup) ? OPERATION_PROGRESS[busy] : undefined
   const progressInSteps = shown === 'setup' && progressOutsideSteps && ['start', 'prepare', 'create'].includes(busy)
   const problem = error || (!busy && inventoryError)
   const feedback = (busy && !progressInSteps) || notice || problem ? h('div', { className: 'bt-computer-feedback' },
@@ -335,7 +354,8 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
     problem ? h('p', { className: 'bt-error', role: 'alert' }, problem) : null) : null
 
   const management = h(Section, { title: t('Private desktop'), className: 'bt-computer-setup-details' },
-    stage === 'install' ? h(Row, { label: t('Install from PowerShell'), hint: t('If WinGet is unavailable, use the installation guide.') },
+    stage === 'install' && installCommand ? h(Row, { label: t('Install from PowerShell'),
+      hint: t(bundled ? 'Run this command as administrator.' : 'If WinGet is unavailable, use the installation guide.') },
       h('code', { className: 'bt-computer-install-command' }, installCommand),
       button('Copy', copyInstallCommand)) : null,
     h(Row, { label: t('Startup check'), hint: prepared && perBot && !startupBot ? t('Add a Bot to check its private desktop.') : undefined },
@@ -405,7 +425,7 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
         onClick: () => { setDetails(false); setSetupFrame(null); setOpen(canManage ? 'manage' : 'setup'); if (!busy) void run('check', recheck) },
       }, t(canManage ? 'Manage' : 'Set up'))),
     shown ? h(SetupDialog, {
-      close: () => setOpen(null), leaving, returnFocus: setupButton, steps, managing: shown === 'manage', details, toggleDetails: () => setDetails(value => !value),
+      close: () => setOpen(null), trigger: setupButton, leaving, steps, managing: shown === 'manage', details, toggleDetails: () => setDetails(value => !value),
       check: () => void run('check', recheck), busy: !!busy, feedback, continueSetup: (shown === 'manage' ? canManage : setupReady) ? onContinue : undefined,
     }, management) : feedback)
 }

@@ -241,6 +241,62 @@ test('takeover waits for driver shutdown, and hand-back invalidates a pending ta
   await assert.rejects(bot.action('first'), /control ended/u)
 })
 
+test('inline private takeover waits for its driver before reporting success', async t => {
+  const started = controllable()
+  const ready = controllable()
+  const service = createComputerService({ 'private-desktop': { open: () => { started.resolve(); return ready.promise } } }, async () => true)
+  t.after(async () => {
+    ready.resolve({ close: async () => {} })
+    await service.close()
+  })
+  const { conversation } = await select(service)
+  const { display } = await service.inline(conversation, 'status')
+  const taking = service.inline(conversation, 'take', undefined, display)
+  await started.promise
+  const transition = await Promise.race([taking.then(() => 'taken'), new Promise(resolve => setImmediate(() => resolve('connecting')))])
+  ready.resolve({ close: async () => {} })
+  assert.equal(transition, 'connecting')
+  assert.equal((await taking).status, 'user')
+})
+
+test('inline private takeover releases a rejected driver and can be retried', async t => {
+  let attempts = 0
+  const service = createComputerService({ 'private-desktop': { open: async () => {
+    if (++attempts === 1) throw new Error('Driver did not start')
+    return { close: async () => {} }
+  } } }, async () => true)
+  t.after(() => service.close())
+  const { conversation } = await select(service)
+  const { display } = await service.inline(conversation, 'status')
+  await assert.rejects(service.inline(conversation, 'take', undefined, display), /Driver did not start/u)
+  assert.equal((await service.inline(conversation, 'status')).status, 'idle')
+  assert.equal((await service.inline(conversation, 'take', undefined, display)).status, 'user')
+})
+
+test('hand-back during private driver startup invalidates the pending takeover', async t => {
+  const started = controllable()
+  const ready = controllable()
+  const stopped = controllable()
+  const service = createComputerService({ 'private-desktop': { open: (_window, signal) => {
+    signal.addEventListener('abort', () => stopped.resolve(), { once: true })
+    started.resolve()
+    return ready.promise
+  } } }, async () => true)
+  t.after(async () => {
+    ready.resolve({ close: async () => {} })
+    await service.close()
+  })
+  const { conversation } = await select(service)
+  const { display } = await service.inline(conversation, 'status')
+  const rejected = assert.rejects(service.inline(conversation, 'take', undefined, display), /control ended/u)
+  await started.promise
+  const returning = service.inline(conversation, 'hand-back', undefined, display)
+  await stopped.promise
+  ready.resolve({ close: async () => {} })
+  await rejected
+  assert.equal((await returning).status, 'idle')
+})
+
 test('local takeover reserves the desktop for physical input and releases the first approved waiter', async t => {
   const service = createComputerService({
     'local-desktop': { open: async () => ({ run: async () => image, close: async () => {} }) },

@@ -72,12 +72,31 @@ var ZH = {
   "Loading desktops…": "正在加载桌面…",
   "The desktop screen could not be captured. Try again in a moment.": "暂时无法获取桌面画面，稍后将自动重试。",
   "Start two Bot desktops to view them here.": "先启动两台 Bot 的私有桌面。",
+  "Enable WSL 2": "启用 WSL 2",
+  "WSL 2 setup guide": "WSL 2 设置指南",
+  "Enable WSL 2, restart your computer, then check again.": "启用 WSL 2 并重启电脑，然后重新检测。",
+  "Run this command as administrator.": "请以管理员身份运行此命令。",
+  "Start desktop runtime": "启动桌面环境",
+  "Checking the bundled desktop runtime…": "正在校验应用附带的桌面运行环境…",
+  "Importing the bundled desktop runtime…": "正在导入桌面运行环境…",
+  "Starting the desktop service…": "正在启动桌面服务…",
+  "Start the desktop runtime to use the private desktop.": "请先启动桌面环境。",
+  "The bundled desktop runtime is missing. Reinstall DS Bot App.": "应用附带的桌面运行环境缺失，请重新安装 DS Bot App。",
+  "The private desktop runtime data does not match its WSL environment. Its files have been kept.": "私有桌面运行环境与 WSL 中的记录不匹配，原有文件已保留。",
+  "Could not download the private desktop image. Check your network connection and try again.": "无法下载私有桌面镜像，请检查网络连接后重试。",
+  "There is not enough disk space to set up the private desktop. Free up space on the drive that stores its data, then try again.": "磁盘空间不足，无法设置私有桌面。请在存放私有桌面数据的盘上释放空间后重试。",
+  "Could not import the bundled desktop runtime. Check WSL 2 and try again.": "无法导入桌面运行环境，请检查 WSL 2 后重试。",
+  "The bundled desktop runtime is missing or damaged. Reinstall DS Bot App.": "应用附带的桌面运行环境缺失或损坏，请重新安装 DS Bot App。",
+  "Enable or update WSL 2 and restart this PC before starting the private desktop.": "请启用或更新 WSL 2，并重启电脑后再启动私有桌面。",
+  "The desktop runtime does not support the required resource limits.": "桌面运行环境无法应用所需的资源限制。",
+  "Starting the desktop runtime timed out. Refresh status before trying again.": "启动桌面环境超时，请重新检测后再试。",
   "Install the desktop runtime": "安装桌面运行环境",
   "Start the desktop runtime": "启动桌面运行环境",
   "Podman installation guide": "查看 Podman 安装指南",
   "Install Podman Desktop with the WSL 2 backend, then return here.": "使用 WSL 2 后端安装 Podman Desktop，然后返回此处。",
   "Start Podman machine": "启动 Podman 虚拟机",
   "The Podman machine could not enable resource limits for the private desktop.": "无法为私有桌面启用资源限制。",
+  "The first start imports the bundled desktop runtime.": "首次启动会导入应用附带的桌面运行环境。",
   "The first start may download the WSL 2 environment.": "首次启动可能需要下载 WSL 2 环境。",
   "Waiting for the desktop service…": "正在等待桌面服务就绪…",
   "The Podman machine is running, but its desktop service did not become ready. Restart the Podman machine and try again.": "Podman 虚拟机已启动，但桌面服务未能就绪。请重启 Podman 虚拟机后再试。",
@@ -161,6 +180,10 @@ var ZH = {
   "Prepare desktop": "准备桌面",
   "Rebuild desktop": "重建桌面",
   "Checking desktop runtime…": "正在检查桌面运行环境…",
+  "Checking the bundled desktop image…": "正在校验随应用提供的桌面镜像…",
+  "Importing desktop image…": "正在导入桌面镜像…",
+  "The bundled private desktop image is missing or damaged. Reinstall DS Bot App.": "随应用提供的私有桌面镜像缺失或损坏，请重新安装 DS Bot App。",
+  "Could not import the private desktop image. Check the desktop runtime and available disk space.": "无法导入私有桌面镜像，请检查桌面运行环境和可用磁盘空间。",
   "Building desktop image…": "正在构建桌面镜像…",
   "Downloading desktop image…": "正在下载桌面镜像…",
   "Verifying desktop image…": "正在验证桌面镜像…",
@@ -190,6 +213,7 @@ var ZH = {
   "The private desktop is unavailable while it is being prepared.": "准备期间无法使用私有桌面。",
   "Could not build the private desktop image. Check the desktop runtime and its network connection.": "无法构建私有桌面镜像。请检查桌面运行环境和网络连接。",
   "Preparing the private desktop timed out.": "准备私有桌面超时。",
+  "Starting the private desktop timed out. Try again in a moment.": "启动私有桌面超时，请稍后重试。",
   "Stop computer control before preparing the private desktop.": "请先停止电脑操控，再准备私有桌面。",
   "Stop the private desktop before rebuilding it.": "请先停止私有桌面，再重建。",
   "Desktop preparation was cancelled.": "桌面准备已取消。",
@@ -16678,6 +16702,7 @@ function computerError(failure) {
 // src/client/computer-settings.js
 var import_react42 = require("react");
 var installCommands = {
+  "cua-wsl": "wsl --install --no-distribution",
   docker: "winget install --exact --id Docker.DockerDesktop",
   podman: "winget install --exact --id RedHat.Podman-Desktop"
 };
@@ -16693,10 +16718,15 @@ var PHASES = {
   "restarting-desktop": "Restarting the private desktop…",
   "checking-runtime": "Checking desktop runtime…",
   "initializing-runtime": "Initializing the Podman machine…",
+  "checking-cua-runtime-archive": "Checking the bundled desktop runtime…",
+  "importing-cua-runtime": "Importing the bundled desktop runtime…",
+  "starting-cua-runtime": "Starting the desktop service…",
   "starting-runtime": "Starting the Podman machine…",
   "waiting-runtime": "Waiting for the desktop service…",
   "enabling-runtime-limits": "Enabling desktop resource limits…",
   "building-image": "Building desktop image…",
+  "checking-image-archive": "Checking the bundled desktop image…",
+  "importing-image": "Importing desktop image…",
   "downloading-image": "Downloading desktop image…",
   "checking-image": "Verifying desktop image…",
   "checking-container": "Checking desktop instance…",
@@ -16707,16 +16737,16 @@ var PHASES = {
   "connecting-driver": "Connecting to the desktop…",
   "capturing-frame": "Getting the first frame…"
 };
-function SetupDialog({ close, leaving, returnFocus, steps, managing, details, toggleDetails, check, busy, feedback, continueSetup, children }) {
+function SetupDialog({ close, leaving, steps, managing, details, toggleDetails, check, busy, feedback, continueSetup, trigger, children }) {
   const dialog = (0, import_react42.useRef)(null);
-  (0, import_react42.useEffect)(() => {
+  (0, import_react42.useLayoutEffect)(() => {
     const node = dialog.current;
     node.showModal();
     return () => {
       node.close();
-      returnFocus.current?.focus();
+      queueMicrotask(() => trigger.current?.focus({ preventScroll: true }));
     };
-  }, [returnFocus]);
+  }, [trigger]);
   return (0, import_react42.createElement)("dialog", {
     className: "bt-computer-setup",
     ref: dialog,
@@ -16724,7 +16754,10 @@ function SetupDialog({ close, leaving, returnFocus, steps, managing, details, to
     "aria-labelledby": "bt-computer-setup-title",
     "data-managing": managing || void 0,
     onKeyDown: (event) => {
-      if (event.key === "Escape") event.stopPropagation();
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
     },
     onCancel: (event) => {
       event.preventDefault();
@@ -16851,6 +16884,21 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
     const timer = setInterval(() => setElapsed(Math.floor((performance.now() - started) / 1e3)), 1e3);
     return () => clearInterval(timer);
   }, [busy, awaitingConfirmation]);
+  (0, import_react42.useEffect)(() => {
+    if (!setupFrame || !bridge?.settings) return void 0;
+    let active = true;
+    void bridge.settings("inventory", JSON.parse(botIds)).then((result) => {
+      if (!active) return;
+      setInstances(result);
+      setInventoryError("");
+      if (!result.some((instance) => instance.id === setupFrame.id && instance.running)) setSetupFrame(null);
+    }, (failure) => {
+      if (active) setInventoryError(computerError(failure));
+    });
+    return () => {
+      active = false;
+    };
+  }, [bridge, botIds, setupFrame]);
   if (!bridge?.settings) return null;
   async function run2(op, action, success) {
     if (operation.current) return;
@@ -16865,12 +16913,6 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
     try {
       if (await action(id) && success) setNotice(success);
     } catch (failure) {
-      if (op !== "check") {
-        try {
-          await recheck();
-        } catch {
-        }
-      }
       setError(computerError(failure));
     } finally {
       operation.current = null;
@@ -16883,7 +16925,10 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
     setInstances(result.instances);
     setInventoryError(result.inventoryError ?? "");
     if (result.stage !== "prepared") setOpen((mode) => mode === "manage" ? "setup" : mode);
-    setSetupFrame((frame) => frame && result.instances?.some((instance) => instance.id === frame.id && instance.running) ? frame : null);
+    setSetupFrame((frame) => {
+      if (result.stage !== "prepared" || result.instances && !result.instances.some((instance) => instance.id === frame?.id && instance.running)) return null;
+      return frame;
+    });
   }
   async function recheck() {
     applyStatus(await readStatus(bridge, botIds));
@@ -16905,7 +16950,9 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
   const running = instances?.filter((instance) => instance.running).length;
   const prepared = stage === "prepared";
   const podman = settings?.runtime === "podman";
-  const installCommand = podman ? installCommands.podman : installCommands.docker;
+  const bundled = settings?.runtime === "cua-wsl";
+  const installCommand = installCommands[settings?.runtime];
+  const trackStartup = bundled || podman;
   const startRuntime = () => void run2("start", async (id) => {
     await bridge.settings("start", null, id);
     return recheck();
@@ -16959,12 +17006,9 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
   }
   function createDesktop() {
     void run2("create", async (id) => {
-      const image = await bridge.settings("start-instance", setupOperator, id);
-      const result = await readStatus(bridge, botIds);
-      applyStatus(result);
-      const instance = result.instances?.find((instance2) => matchesSetup(instance2) && instance2.running);
-      if (!instance) throw new Error("The private desktop is stopped.");
-      setSetupFrame({ id: instance.id, image, label: setupLabel });
+      const desktop = await bridge.settings("start-instance", setupOperator, id);
+      if (!desktop) return false;
+      setSetupFrame({ id: desktop.id, image: desktop.image, label: setupLabel });
       return true;
     });
   }
@@ -17014,7 +17058,7 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
   const minutes = Number(idle);
   const invalid = idle === "" || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > 1440;
   const setupInstance = instances?.find(matchesSetup);
-  const setupReady = prepared && Boolean(setupInstance?.running && setupFrame?.id === setupInstance.id);
+  const setupReady = prepared && Boolean(setupFrame);
   const progressView = (fallback) => {
     if (awaitingConfirmation) return (0, import_react42.createElement)(
       "div",
@@ -17026,7 +17070,7 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
     return (0, import_react42.createElement)(
       "div",
       { className: "bt-computer-progress" },
-      (0, import_react42.createElement)("div", { role: "status" }, label, step && total ? ` ${step}/${total}` : ""),
+      (0, import_react42.createElement)("div", { role: "status" }, label, step && total ? ["checking-cua-runtime-archive", "checking-image-archive", "importing-image"].includes(progress?.phase) ? ` ${step}%` : ` ${step}/${total}` : ""),
       (0, import_react42.createElement)("time", null, `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`),
       (0, import_react42.createElement)("progress", { "aria-label": label, ...step && total ? { value: step, max: total } : {} })
     );
@@ -17034,20 +17078,20 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
   const canManage = prepared && Boolean(instances?.length);
   const steps = [
     {
-      label: "Install the desktop runtime",
+      label: bundled ? "Enable WSL 2" : "Install the desktop runtime",
       done: runtimeInstalled,
       action: stage === "install" && settings ? button(
-        podman ? "Podman installation guide" : "Docker Desktop installation guide",
+        bundled ? "WSL 2 setup guide" : podman ? "Podman installation guide" : "Docker Desktop installation guide",
         () => void run2("install", () => bridge.settings("install"))
       ) : null,
-      hint: stage === "install" && settings ? podman ? "Install Podman Desktop with the WSL 2 backend, then return here." : "Install Docker Desktop with the WSL 2 backend, then return here." : void 0
+      hint: stage === "install" && settings ? bundled ? "Enable WSL 2, restart your computer, then check again." : podman ? "Install Podman Desktop with the WSL 2 backend, then return here." : "Install Docker Desktop with the WSL 2 backend, then return here." : void 0
     },
     {
       label: "Start the desktop runtime",
       done: runtimeRunning,
-      action: stage === "start" && settings ? button(podman ? "Start Podman machine" : "Open Docker Desktop", startRuntime) : null,
-      hint: stage === "start" && settings ? podman ? "The first start may download the WSL 2 environment." : "Finish Docker Desktop setup and wait for the Linux engine." : void 0,
-      extra: busy === "start" && podman ? progressView("Checking desktop runtime…") : null
+      action: stage === "start" && settings ? button(bundled ? "Start desktop runtime" : podman ? "Start Podman machine" : "Open Docker Desktop", startRuntime) : null,
+      hint: stage === "start" && settings ? trackStartup ? bundled ? "The first start imports the bundled desktop runtime." : "The first start may download the WSL 2 environment." : "Finish Docker Desktop setup and wait for the Linux engine." : void 0,
+      extra: busy === "start" && trackStartup ? progressView("Checking desktop runtime…") : null
     },
     {
       label: "Desktop preparation",
@@ -17069,7 +17113,7 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
       extra: busy === "create" ? progressView(OPERATION_PROGRESS.create) : setupReady ? previewImage(setupFrame) : null
     }
   ];
-  const progressOutsideSteps = busy && (busy !== "start" || podman) ? OPERATION_PROGRESS[busy] : void 0;
+  const progressOutsideSteps = busy && (busy !== "start" || trackStartup) ? OPERATION_PROGRESS[busy] : void 0;
   const progressInSteps = shown === "setup" && progressOutsideSteps && ["start", "prepare", "create"].includes(busy);
   const problem = error || !busy && inventoryError;
   const feedback = busy && !progressInSteps || notice || problem ? (0, import_react42.createElement)(
@@ -17081,9 +17125,12 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
   const management = (0, import_react42.createElement)(
     Section,
     { title: t("Private desktop"), className: "bt-computer-setup-details" },
-    stage === "install" ? (0, import_react42.createElement)(
+    stage === "install" && installCommand ? (0, import_react42.createElement)(
       Row3,
-      { label: t("Install from PowerShell"), hint: t("If WinGet is unavailable, use the installation guide.") },
+      {
+        label: t("Install from PowerShell"),
+        hint: t(bundled ? "Run this command as administrator." : "If WinGet is unavailable, use the installation guide.")
+      },
       (0, import_react42.createElement)("code", { className: "bt-computer-install-command" }, installCommand),
       button("Copy", copyInstallCommand)
     ) : null,
@@ -17245,8 +17292,8 @@ function ComputerSettings({ Section, Row: Row3, bots, privateSetup = false, onCo
     ),
     shown ? (0, import_react42.createElement)(SetupDialog, {
       close: () => setOpen(null),
+      trigger: setupButton,
       leaving,
-      returnFocus: setupButton,
       steps,
       managing: shown === "manage",
       details,
@@ -24401,7 +24448,7 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
   }
   if (!bridge) return null;
   const desktopPlace = PLACES.find((item) => item.target && item.target === state.target);
-  const activePlace = !desktopPlace ? "off" : place === "auto" && desktopPlace.id === "private" ? "auto" : desktopPlace.id;
+  const activePlace = desktopPlace ? place === "auto" && desktopPlace.id === "private" ? "auto" : desktopPlace.id : place === "off" ? "off" : "auto";
   const targetLabel = desktopPlace && t(group ? "Shared group desktop" : desktopPlace.label);
   const live = state.target === "private-desktop" && state.status === "user" && typeof bridge.live === "function";
   const busy = Boolean(pending2);
@@ -24437,7 +24484,7 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
         await call("computer-stop", { subject });
         if (current()) {
           show2({});
-          setPlace(null);
+          setPlace("off");
         }
       });
     } else if (next === "local") {

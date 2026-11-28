@@ -1,3 +1,4 @@
+import { cuaBootstrapTimeout } from '../src/computer/cua-runtime.mjs'
 import { desktopRuntime } from '../src/computer/docker-installation.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
@@ -167,7 +168,8 @@ async function nativeButton(python, pid, names) {
   try {
     await exec(python, ['-X', 'utf8', '-c', confirmDialog, String(pid), ...names], { windowsHide: true, timeout: 50_000 })
   } catch (error) {
-    throw new Error(error.stdout?.trim() || error.stderr?.trim() || 'The Windows helper could not confirm the test dialog.')
+    const detail = error.stdout?.trim() || error.stderr?.trim() || error.code || 'no exit code'
+    throw new Error(`The Windows helper could not select ${names[0]} (exit ${error.code ?? 'unknown'}, killed ${Boolean(error.killed)}): ${detail}`, { cause: error })
   }
 }
 
@@ -214,7 +216,7 @@ async function press(cdp, key, code, windowsVirtualKeyCode) {
   for (const type of ['keyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode })
 }
 
-export async function checkComputer({ cdp, until, evaluate, work, python, pid, mode, windowState, onDesktop, onGrant, fixture, legacyDockerImage }) {
+export async function checkComputer({ cdp, until, evaluate, work, python, pid, mode, windowState, onDesktop, onGrant, fixture, legacyDockerImage, computerDir }) {
   const click = async (selector, ...labels) => {
     const find = byText(selector, labels)
     await until(`(() => { const button = ${find}; if (!button || button.disabled) return false; button.click(); return true })()`, labels[0], 25_000)
@@ -262,6 +264,7 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     await evaluate("document.querySelector('.bt-computer-places button').textContent.trim() === '自动'")
       ? ['自动', '私有桌面', '这台电脑', '关闭'] : ['Automatic', 'Private desktop', 'This computer', 'Off'])
   assert.equal(await evaluate("document.querySelectorAll('.bt-computer-places button svg').length"), 4)
+  assert.equal(await evaluate("document.querySelector('.bt-computer-places button').getAttribute('aria-pressed')"), 'true')
   if (mode !== 'linux') await checkWindows()
   if (mode === 'windows') return
   await checkLinux()
@@ -513,7 +516,7 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     console.log(`check-packed: ${legacyDockerImage ? 'legacy Docker' : 'fresh'} setup opened at stage ${setupStage}`)
     if (legacyDockerImage) assert.equal(setupStage, 'prepare')
     const freshMachine = process.env.DS_BOT_PACKED_FRESH_MACHINE === '1'
-    if (freshMachine) assert.equal(setupStage, 'start', 'Start this test with no DS Bot Podman machine.')
+    if (freshMachine) assert.equal(setupStage, 'start', 'Start this test with no private desktop runtime for the test profile.')
     const setupProgress = step => `document.querySelector('.bt-computer-steps li:nth-child(${step}) .bt-computer-progress')`
     const checkConfirmation = async progress => {
       await until(`/Waiting for confirmation|等待确认/.test(${progress}?.textContent ?? '')`, 'waiting for desktop confirmation')
@@ -532,17 +535,18 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
       await capture(screenshot)
     }
     if (setupStage === 'start') {
-      await click(settings, 'Start Podman machine', '启动 Podman 虚拟机')
+      await click(settings, ...(legacyDockerImage ? ['Open Docker Desktop', '打开 Docker Desktop'] : ['Start desktop runtime', '启动桌面环境']))
       if (freshMachine) {
-        await until(`/Initializing the Podman machine|正在初始化 Podman/.test(${setupProgress(2)}?.textContent ?? '')`,
-          'fresh Podman machine initialization', 20_000)
+        await until(`/Checking the bundled desktop runtime|Importing the bundled desktop runtime|Starting the desktop service|正在校验应用附带的桌面运行环境|正在导入桌面运行环境|正在启动桌面服务/.test(${setupProgress(2)}?.textContent ?? '')`,
+          'fresh managed desktop initialization', 20_000)
       }
       await checkProgress(2, process.env.DS_BOT_PACKED_RUNTIME_PROGRESS_SCREENSHOT)
       const prepareButton = byText(settings, ['Prepare desktop', '准备桌面'])
       const setupAlert = `document.querySelector('.bt-computer-settings [role="alert"]')?.innerText`
-      await until(`${prepareButton}?.disabled === false || Boolean(${setupAlert})`, 'desktop runtime started', 10 * 60_000)
+      const runtimeWait = legacyDockerImage ? 16 * 60_000 : cuaBootstrapTimeout + 3 * 60_000
+      await until(`${prepareButton}?.disabled === false || Boolean(${setupAlert})`, 'desktop runtime started', runtimeWait)
       assert.equal(await evaluate(`${prepareButton}?.disabled`), false, await evaluate(setupAlert))
-      console.log('check-packed: the setup guide started the Podman machine')
+      console.log('check-packed: the setup guide started the desktop runtime')
     }
     await click(settings, 'Prepare desktop', '准备桌面')
     await checkConfirmation(setupProgress(3))
@@ -579,7 +583,8 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     console.log('check-packed: private desktop image prepared')
     const waitView = (expression, label) => until(expression, label, 45_000)
     const { runtime = 'docker' } = JSON.parse(readFileSync(imageRecord, 'utf8'))
-    const backend = desktopRuntime(runtime)
+    assert.equal(runtime, legacyDockerImage ? 'docker' : 'cua-wsl')
+    const backend = desktopRuntime(runtime, { computerDir, cuaHome: join(work, 'shell', 'computer-runtime') })
     await backend.verify()
     const instance = readFileSync(join(work, 'shell', 'computer-instance.txt'), 'utf8').trim()
     assert.match(instance, /^[a-f0-9-]{36}$/u)
@@ -608,6 +613,37 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     assert.equal(await running(container), 'true', 'The setup guide must leave the new desktop running.')
     console.log(`check-packed: setup created a running private desktop and rendered its first frame in ${Math.round((performance.now() - startupBegan) / 1000)}s`)
     await capture(process.env.DS_BOT_PACKED_SETUP_SCREENSHOT)
+    const xprop = (target, ...args) => backend.command(['exec', target, 'xprop', '-display', ':1', ...args], { timeout: 4000 })
+    async function activeWindow(target) {
+      const { stdout } = await xprop(target, '-root', '_NET_ACTIVE_WINDOW')
+      const id = stdout.match(/0x[0-9a-f]+/u)?.[0]
+      return id && id !== '0x0' ? (await xprop(target, '-id', id, '_NET_WM_NAME')).stdout.trim() : ''
+    }
+    async function waitForWindow(target, title, timeout = 15_000) {
+      let lastTitle = ''
+      let failures = 0
+      let lastFailure
+      try {
+        await waitFor(async () => {
+          try {
+            lastTitle = await activeWindow(target)
+            return lastTitle.includes(title)
+          } catch (error) {
+            // XFCE can close the previous window between the two X11 reads.
+            if (error.code !== 'CUA_RUNTIME_UNAVAILABLE' && !/BadWindow/iu.test(error.stderr ?? '')) throw error
+            failures++
+            lastFailure = error.diagnostic ?? 'window closed'
+            return false
+          }
+        }, title, timeout)
+      } catch (error) {
+        const summary = result => result.stdout?.trim() ?? result.diagnostic ?? result.code ?? 'unavailable'
+        const windows = await xprop(target, '-root', '_NET_CLIENT_LIST').then(summary, summary)
+        const processes = await backend.command(['exec', target, 'ps', '-C', 'xfce4-terminal', '-o', 'pid=,stat=,comm='], { timeout: 4000 })
+          .then(summary, summary)
+        throw new Error(`${error.message} Last active window: ${lastTitle || '(none)'}; X11 probe failures: ${failures}${lastFailure ? ` (${lastFailure})` : ''}; windows: ${windows || '(none)'}; terminals: ${processes || '(none)'}.`, { cause: error })
+      }
+    }
     if (mode === 'live') {
       await click(settings, 'Open private desktop', '打开私有桌面').catch(async () => {
         if (await evaluate("!!document.querySelector('.bt-computer-setup')")) await click(settings, 'Close', '关闭')
@@ -622,18 +658,9 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
       await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server', '--maximize',
         '--title=Private desktop QA', '-x', 'sh', '-c', 'printf "Copy this code: %s\\n> " "$2"; IFS= read -r line && printf "%s" "$line" > "$1"',
         'fixture', botInput, marker)
-      await waitFor(async () => {
-        const { stdout } = await runDocker('exec', container, 'xprop', '-root', '_NET_ACTIVE_WINDOW')
-        const id = stdout.match(/0x[0-9a-f]+/u)?.[0]
-        return id && id !== '0x0' && (await runDocker('exec', container, 'xprop', '-id', id, '_NET_WM_NAME')).stdout.includes('Private desktop QA')
-      }, 'the isolated desktop input fixture', 15_000)
+      await waitForWindow(container, 'Private desktop QA')
       await checkLiveDesktop('private', marker, () => runDocker('exec', container, 'cat', botInput).then(({ stdout }) => stdout, () => undefined))
       return
-    }
-    const activeWindow = async () => {
-      const { stdout } = await runDocker('exec', container, 'xprop', '-root', '_NET_ACTIVE_WINDOW')
-      const id = stdout.match(/0x[\da-f]+/u)?.[0]
-      return id && id !== '0x0' ? (await runDocker('exec', container, 'xprop', '-id', id, '_NET_WM_NAME')).stdout : ''
     }
     if (process.env.DS_BOT_PACKED_GROUP_ONLY === '1') {
       await click(settings, 'Close', '关闭')
@@ -677,7 +704,16 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await until("!document.querySelector('.bt-computer-setup') && !!document.querySelector('.bt-settings-layer')", 'Escape closes only the setup dialog')
-    assert.equal(await evaluate(`document.activeElement === ${byText(settings, ['Manage', '管理'])}`), true, 'Closing setup must return focus to its settings button.')
+    const setupEntry = `document.querySelector('.bt-computer-settings button')`
+    try {
+      await until(`document.activeElement === ${setupEntry}`, 'focus returns to the private desktop settings button')
+      await until(`Boolean(${byText(settings, ['Manage', '管理'])})`, 'the private desktop settings button switches to Manage')
+    } catch (error) {
+      const focus = await evaluate(`({ activeTag: document.activeElement?.tagName, activeClass: document.activeElement?.className,
+        activeLabel: document.activeElement?.getAttribute('aria-label'), documentFocused: document.hasFocus(),
+        entryLabel: ${setupEntry}?.textContent.trim(), feedback: document.querySelector('.bt-computer-settings [role=alert]')?.textContent })`)
+      throw new Error(`${error.message}: ${JSON.stringify(focus)}`, { cause: error })
+    }
     await evaluate("document.querySelector('.bt-settings-close').click()")
     await until("!document.querySelector('.bt-settings-layer')", 'settings closed after setup')
     await openPane()
@@ -722,14 +758,16 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     await waitView(frameReady, 'the first desktop frame after authorizing again')
     console.log('check-packed: minimizing cleared the desktop grant and restoring allowed a fresh preview')
     await click(pane, 'Take control', '接管')
-    await waitView(`${activeFrame}`, 'human control in the main window')
+    try {
+      await waitView(activeFrame, 'human control in the main window')
+    } catch (error) {
+      const panel = await evaluate("document.querySelector('.bt-computer')?.innerText")
+      throw new Error(`${error.message}: ${panel}`, { cause: error })
+    }
     const path = '/home/cua/workspace/viewer-check.txt'
     await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server',
       '--title=DS Bot viewer input', '-x', 'sh', '-c', 'IFS= read -r line && printf "%s" "$line" > "$1"', 'fixture', path)
-    for (let attempt = 0; !(await activeWindow()).includes('DS Bot viewer input'); attempt++) {
-      assert.ok(attempt < 25, 'The terminal fixture did not get focus.')
-      await sleep(200)
-    }
+    await waitForWindow(container, 'DS Bot viewer input')
     for (const [key, code, virtualKey] of [['d', 'KeyD', 68], ['s', 'KeyS', 83], ['Enter', 'Enter', 13]]) {
       await waitView(activeFrame, 'viewer input readiness')
       await evaluate(`${canvas}.focus()`)
@@ -783,10 +821,7 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     await runDocker('exec', container, 'sh', '-c', 'printf "%s" "$1" > /home/cua/workspace/scroll.html', 'fixture', html)
     await runDocker('exec', '-d', container, 'chromium', '--no-first-run', '--start-maximized',
       'file:///home/cua/workspace/scroll.html')
-    for (let attempt = 0; !(await activeWindow()).includes('Desktop input fixture'); attempt++) {
-      assert.ok(attempt < 35, 'The desktop input fixture did not get focus.')
-      await sleep(300)
-    }
+    await waitForWindow(container, 'Desktop input fixture')
     // The driver must stay connected past the short Docker command deadline.
     await sleep(16_000)
     await waitView(activeFrame, 'the viewer staying connected')
@@ -797,25 +832,14 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     for (const type of ['mousePressed', 'mouseReleased']) {
       await cdp.call('Input.dispatchMouseEvent', { type, ...pointer, button: 'left', clickCount: 1 })
     }
-    for (let attempt = 0; !(await activeWindow()).includes('Click verified'); attempt++) {
-      assert.ok(attempt < 30, 'The click did not focus the remote input.')
-      await sleep(200)
-    }
+    await waitForWindow(container, 'Click verified')
     await evaluate(`(() => {
       const clipboardData = new DataTransfer();
       clipboardData.setData('text/plain', 'DS Bot clipboard check');
       ${canvas}.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
     })()`)
-    for (let attempt = 0; !(await activeWindow()).includes('Paste verified'); attempt++) {
-      assert.ok(attempt < 30, 'Pasting did not insert text in the remote input.')
-      await sleep(200)
-    }
-    const verifyInput = async (title) => {
-      for (let attempt = 0; !(await activeWindow()).includes(title); attempt++) {
-        assert.ok(attempt < 30, `The remote page did not report: ${title}`)
-        await sleep(200)
-      }
-    }
+    await waitForWindow(container, 'Paste verified')
+    const verifyInput = title => waitForWindow(container, title)
     const desktopControls = `${livePanel} .bt-computer-live-controls`
     // Grab the guest keyboard briefly so XFCE cannot handle this combination as logout.
     const keys = '/tmp/ds-bot-packed-key-events'
@@ -1035,10 +1059,7 @@ print((value or b'').decode(), end='')
     const botInput = '/home/cua/workspace/bot-check.txt'
     await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server',
       '--title=DS Bot model input', '-x', 'sh', '-c', 'IFS= read -r line && printf "%s" "$line" > "$1"', 'fixture', botInput)
-    for (let attempt = 0; !(await activeWindow()).includes('DS Bot model input'); attempt++) {
-      assert.ok(attempt < 25, 'The model input fixture did not get focus.')
-      await sleep(200)
-    }
+    await waitForWindow(container, 'DS Bot model input')
     await checkBotDesktop('private', () => runDocker('exec', container, 'cat', botInput).then(({ stdout }) => stdout, () => undefined))
     await openPane()
     const previousPart = (await api('state', {})).bots.find(bot => bot.id === state.mainBotId).sessionId
@@ -1141,7 +1162,7 @@ print((value or b'').decode(), end='')
       await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server',
         '--title=DS Bot group queue fixture', '--hold', '-x', 'sh', '-c',
         'for n in 1 2; do IFS= read -r line || exit 1; printf "%s\\n" "$line" >> "$1"; done', 'fixture', file)
-      await waitFor(async () => (await activeWindow()).includes('DS Bot group queue fixture'), 'the shared desktop input fixture', 10_000)
+      await waitForWindow(container, 'DS Bot group queue fixture')
       const marker = `fixture-group-${Date.now()}`
       const details = `document.querySelector('${panel} .bt-work-head button[aria-label="Details"], ${panel} .bt-work-head button[aria-label="\u8be6\u60c5"]')`
       await until(`(() => { const tab = ${details}; if (!tab) return false; tab.click(); return true })()`, 'the group details tab')
@@ -1214,12 +1235,7 @@ print((value or b'').decode(), end='')
         const title = `DS Bot workspace input ${index}`
         await runDocker('exec', '-d', target, '/usr/bin/xfce4-terminal', '--disable-server',
           `--title=${title}`, '-x', 'sh', '-c', 'IFS= read -r line && printf "%s" "$line" > "$1"', 'fixture', file)
-        await waitFor(async () => {
-          const { stdout } = await runDocker('exec', target, 'xprop', '-root', '_NET_ACTIVE_WINDOW')
-          const active = stdout.match(/0x[\da-f]+/u)?.[0]
-          if (!active || active === '0x0') return false
-          return (await runDocker('exec', target, 'xprop', '-id', active, '_NET_WM_NAME')).stdout.includes(title)
-        }, `input fixture in desktop ${index}`, 12_000)
+        await waitForWindow(target, title)
         await click(`${panel(index)} button`, 'Take control', '接管')
         await waitView(`Boolean(${liveView(index)}?.width) && !${liveView(3 - index)}`, `control switched to desktop ${index}`)
         await evaluate(`${liveView(index)}.focus()`)
@@ -1260,8 +1276,13 @@ print((value or b'').decode(), end='')
       const waitSaved = () => until(`document.querySelector('.bt-computer-settings [role=status]')?.textContent.match(/^(Saved|已保存)$/)`, 'desktop settings saved')
       const resourceLimits = async desktop => {
         const { stdout } = await runDocker('container', 'inspect', '--format', '{{json .HostConfig}}', desktop)
-        const { Memory, MemorySwap, NanoCpus } = JSON.parse(stdout)
-        return [Memory / 1024 ** 3, MemorySwap / 1024 ** 3, NanoCpus / 10 ** 9]
+        const { Memory, MemorySwap, NanoCpus, CgroupParent } = JSON.parse(stdout)
+        if (runtime === 'cua-wsl') {
+          assert.equal(CgroupParent, backend.noSwapParent)
+          await backend.verify()
+          assert.ok([Memory, -1, 0].includes(MemorySwap))
+        }
+        return [Memory / 1024 ** 3, (runtime === 'cua-wsl' ? Memory : MemorySwap) / 1024 ** 3, NanoCpus / 10 ** 9]
       }
       const setLimit = async value => {
         await until(`(() => {
@@ -1472,7 +1493,7 @@ print((value or b'').decode(), end='')
         assert.equal((await authorization(other.id)).target, undefined)
         await closeSettings()
         await until(`${otherRow}?.getAttribute('aria-current') === 'page' && !(${screen})
-          && (${byText(pane, ['Off', '关闭'])})?.getAttribute('aria-pressed') === 'true'`, 'the old pool authorization and preview to clear')
+          && (${byText(pane, ['Automatic', '自动'])})?.getAttribute('aria-pressed') === 'true'`, 'the old pool authorization and preview to clear with Automatic selected')
         try {
           await authorizePrivate()
           await waitFor(async () => (await authorization(other.id)).target === 'private-desktop',

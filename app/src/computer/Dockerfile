@@ -24,7 +24,8 @@ RUN set -eu; \
     fc-cache -f; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*
-COPY --chmod=755 start-desktop.sh /usr/local/bin/ds-bot-desktop
+COPY start-desktop.sh /usr/local/bin/ds-bot-desktop
+RUN chmod 755 /usr/local/bin/ds-bot-desktop
 USER 1000:1000
 HEALTHCHECK NONE
 ENTRYPOINT ["/usr/local/bin/ds-bot-desktop"]

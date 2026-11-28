@@ -223,7 +223,9 @@ async function start() {
       return { ...next, runtime: runtime.name }
     }
     const imageFile = join(dirname(idFile), 'computer-image.json')
-    const runtime = desktopRuntime(await privateDesktopRuntime(imageFile))
+    const runtime = desktopRuntime(await privateDesktopRuntime(imageFile), {
+      computerDir: join(runtimeDir, 'computer'), cuaHome: join(dirname(imageFile), 'computer-runtime'),
+    })
     const backends = {
       'local-desktop': windowsBackend(join(runtimeDir, 'computer', 'cua-driver.exe')),
       'private-desktop': dockerBackend(readFileSync(idFile, 'utf8').trim(), {
@@ -370,8 +372,12 @@ async function start() {
         return computer.startPrivateInstance(value ?? undefined, restart, report)
       }
       if (op === 'install') {
-        await electronShell.openExternal(runtime.name === 'podman' ? 'https://podman-desktop.io/docs/installation/windows-install'
-          : 'https://docs.docker.com/desktop/setup/install/windows-install/')
+        const guides = {
+          'cua-wsl': 'https://learn.microsoft.com/windows/wsl/install',
+          podman: 'https://podman-desktop.io/docs/installation/windows-install',
+          docker: 'https://docs.docker.com/desktop/setup/install/windows-install/',
+        }
+        await electronShell.openExternal(guides[runtime.name])
         return true
       }
       if (op === 'start') {
@@ -406,7 +412,9 @@ async function start() {
       void (async () => {
         assertComputerWindow(event)
         await computer.live(message?.conversation, message?.display, port)
-      })().catch(() => {}).finally(() => port.close())
+      })().catch(error => {
+        console.warn('Could not open private desktop stream:', error.code ?? error.name, error.diagnostic ?? '')
+      }).finally(() => port.close())
     })
     ipcMain.handle('ds-bot:computer-window-shown', (event) => {
       assertWindow(event)

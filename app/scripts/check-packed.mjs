@@ -12,9 +12,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { hostExecutable } from '../src/host-process.mjs'
+import { cuaBootstrapTimeout } from '../src/computer/cua-runtime.mjs'
 import { desktopRuntime } from '../src/computer/docker-installation.mjs'
 import { windowsBackend } from '../src/computer/driver.mjs'
 import { checkComputer, startComputerWindow } from './check-packed-computer.mjs'
+import { unregisterPackedCuaGuest } from './check-packed-cua-cleanup.mjs'
 import { stringify } from 'yaml'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -55,7 +57,8 @@ if (!existsSync(executable)) {
     join(unpacked, 'node_modules', 'ds-bot', 'office.js'),
     ...(windows && process.arch === 'x64' ? [
       'computer/cua-driver.exe', 'computer/cua-driver-uia.exe', 'computer/CUA-LICENSE.txt', 'computer/seccomp.json',
-      'computer/image/Dockerfile', 'computer/image/start-desktop.sh',
+      'computer/image/cua-guest.json', 'computer/image/cua-guest.tar.gz',
+      'computer/image/Dockerfile', 'computer/image/start-desktop.sh', 'computer/image/desktop.json', 'computer/image/desktop.tar.gz',
       'computer/image/cua_driver-0.37.0-py3-none-manylinux_2_31_x86_64.whl',
     ] : []),
   ]
@@ -84,7 +87,7 @@ function stopChildren() {
 }
 
 // An app that hangs, for example behind its error box, must not hold up CI.
-const timeoutMinutes = linuxCheck ? 24 : 8
+const timeoutMinutes = linuxCheck ? cuaBootstrapTimeout / 60_000 + 24 : 8
 setTimeout(() => {
   console.error(`check-packed: FAILED: gave up after ${timeoutMinutes} minutes`)
   stopChildren()
@@ -433,7 +436,7 @@ ${liveRoute}`)
     return { visible: win.isVisible(), minimized: win.isMinimized() };
   })()`) : undefined
   const chatError = await chat(cdp, computerCheck && { fixture, port, work, python, pid: app.pid, problems, mode: computerMode, windowState,
-    legacyDockerImage,
+    legacyDockerImage, computerDir: join(dirname(executable), 'resources', 'computer'),
     onDesktop: value => desktops.set(value.name, value),
     onGrant: subject => grantSubjects.add(subject),
   }).then(() => undefined, error => error)
@@ -517,7 +520,6 @@ ${liveRoute}`)
     if ((await closeApp())?.code !== 0) throw new Error('The restarted app did not quit cleanly.')
     console.log('check-packed: restarting the app requires fresh computer authorization')
   }
-  console.log('check-packed: passed')
 } catch (error) {
   failed = true
   console.error(`check-packed: FAILED: ${error instanceof Error ? error.stack : String(error)}`)
@@ -551,5 +553,14 @@ for (const desktop of desktops.values()) {
     console.error(`check-packed: private desktop fixture cleanup incomplete: ${error.message}`)
   }
 }
-rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+try {
+  if (process.platform === 'win32' && linuxCheck && !legacyDockerImage && await unregisterPackedCuaGuest(work)) {
+    console.log('check-packed: unregistered the isolated WSL guest')
+  }
+  rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+} catch (error) {
+  failed = true
+  console.error(`check-packed: kept test directory ${work}: ${error.message}`)
+}
+if (!failed) console.log('check-packed: passed')
 process.exit(failed ? 1 : 0)

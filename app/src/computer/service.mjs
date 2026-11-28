@@ -279,17 +279,6 @@ export function createComputerService(backends, confirm, { privateMode = () => '
       const { grant, conversation } = workspacePane(id, index)
       await this.local(conversation, op, undefined, grant.token)
       workspacePane(id, index)
-      if (op === 'take') {
-        const lease = grant.lease
-        if (lease?.type !== 'user') throw changed()
-        try {
-          await control.ready(grant.slot, lease.id, lease.owner, 'user')
-          workspacePane(id, index)
-        } catch (error) {
-          if (grant.lease === lease) await release(grant)
-          throw error
-        }
-      }
       return { conversation, display: grant.display }
     },
     closeWorkspace(id) {
@@ -438,7 +427,17 @@ export function createComputerService(backends, confirm, { privateMode = () => '
           if (holder) await release(holder)
           else await grant.slot.draining
           if (closed || grants.get(conversation) !== grant || grant.transition !== transition) throw changed()
-          claim(grant, { session: conversation, turn: randomUUID() }, 'user')
+          const lease = claim(grant, { session: conversation, turn: randomUUID() }, 'user')
+          if (grant.target === 'private-desktop') {
+            // The live viewer's connection timeout starts after the driver is ready.
+            try {
+              await control.ready(grant.slot, lease.id, lease.owner, 'user')
+              if (closed || grants.get(conversation) !== grant || grant.transition !== transition || grant.lease !== lease) throw changed()
+            } catch (error) {
+              if (grant.lease === lease) await release(grant)
+              throw error
+            }
+          }
         } finally {
           if (grant.transition === transition) grant.transition = undefined
           if (grant.slot.handoff === transition) grant.slot.handoff = undefined

@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { Readable } from 'node:stream'
 import { readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { desktopRuntime, podmanProfilePath } from './docker-installation.mjs'
+import { cuaImageVerificationTimeout, desktopReady } from './cua-runtime.mjs'
 import { createDriver, pngFrame } from './driver.mjs'
 import { defaultDesktopLimits, inspectDesktopLimits, resourceArgs, validDesktopLimits } from './limits.mjs'
 import { openLiveDesktop } from './live.mjs'
@@ -24,19 +26,10 @@ export const privateDesktopScope = operator => operator === undefined ? null : c
 const noValues = value => value == null || Object.keys(value).length === 0
 const same = (values, expected) => Array.isArray(values) && values.length === expected.length && expected.every(value => values.includes(value))
 const desktopChanged = () => new Error('The private desktop changed. Refresh the desktop list and try again.')
+const commandFailed = (error, code, message) => Number.isInteger(error.code) && !error.killed && !error.signal
+  && (code === undefined || error.code === code) && message.test(error.stderr ?? '')
 const missingImage = () => Object.assign(new Error('Prepare the private desktop first.'), { code: 'CUA_IMAGE_MISSING' })
 const unsafe = () => new Error('The private desktop configuration changed. Review the desktop runtime resources before starting it again.')
-// X can accept connections before XFCE maps the desktop, yielding a valid but black PNG.
-const desktopReady = String.raw`set -eu
-windows=$(LC_ALL=C /usr/bin/xwininfo -root -tree | awk '/[(]"xfdesktop" "Xfdesktop"[)]/ { print $1 }')
-for window in $windows; do
-    if LC_ALL=C /usr/bin/xprop -id "$window" _NET_WM_WINDOW_TYPE | grep -q '_NET_WM_WINDOW_TYPE_DESKTOP$' &&
-       LC_ALL=C /usr/bin/xwininfo -id "$window" | grep -q 'Map State: IsViewable'; then
-        exit 0
-    fi
-done
-exit 1
-`
 
 export function imageBuildReporter(report) {
   const tails = new Map()
@@ -44,12 +37,12 @@ export function imageBuildReporter(report) {
     const lines = ((tails.get(stream) ?? '') + String(chunk)).split(/[\r\n]/u)
     tails.set(stream, lines.pop().slice(-2048))
     for (const line of lines) {
-      const layer = /^(?:STEP (\d{1,3})\/(\d{1,3}):|#\d+ \[.*?\b(\d{1,3})\/(\d{1,3})\])/u.exec(line.trim())
+      const layer = /^(?:[Ss]tep (\d{1,3})\/(\d{1,3}):|#\d+ \[.*?\b(\d{1,3})\/(\d{1,3})\])/u.exec(line.trim())
       if (layer) {
         const step = Number(layer[1] ?? layer[3])
         const total = Number(layer[2] ?? layer[4])
         if (step > 0 && step <= total) report?.('building-image', { step, total })
-      } else if (/^(?:Copying (?:blob|config)|Getting image source signatures|#\d+ .*?(?:pulling|downloading))/iu.test(line.trim())) {
+      } else if (/^(?:Copying (?:blob|config)|Getting image source signatures|Pulling (?:from|fs layer)|#\d+ .*?(?:pulling|downloading))/iu.test(line.trim())) {
         report?.('downloading-image')
       }
     }
@@ -68,7 +61,7 @@ function validSecurity(options, version, podmanProfile) {
 
 const canonicalImageId = id => typeof id === 'string' && containerIdPattern.test(id) ? `sha256:${id}` : id
 
-export function verifyContainer(info, imageId, instance, id, version = imageVersion, scope, podmanProfile) {
+export function verifyContainer(info, imageId, instance, id, version = imageVersion, scope, podmanProfile, noSwapParent) {
   const { name, mounts } = resources(instance, scope)
   const h = info?.HostConfig
   const c = info?.Config
@@ -77,7 +70,7 @@ export function verifyContainer(info, imageId, instance, id, version = imageVers
   if (!(podman ? podmanImageVersions : imageVersions).includes(version) || info?.Name !== (podman ? name : `/${name}`) || !containerIdPattern.test(info.Id) || (id !== undefined && info.Id !== id) || (podman ? canonicalImageId(info.Image) : info.Image) !== imageId || c?.Labels?.[label] !== instance
     || c.User !== '1000:1000' || !same(c.Entrypoint, ['/usr/local/bin/ds-bot-desktop']) || !noValues(c.Cmd)
     || h?.NetworkMode !== 'none' || h.Privileged !== false || h.PublishAllPorts !== false || h.AutoRemove !== false
-    || !inspectDesktopLimits(h, podman) || h.PidsLimit !== 384 || h.Init !== true
+    || !inspectDesktopLimits(h, podman, noSwapParent) || h.PidsLimit !== 384 || h.Init !== true
     || (podman ? !noValues(info.EffectiveCaps) || !noValues(info.BoundingCaps) : !same(h.CapDrop, ['ALL']))
     || !validSecurity(h.SecurityOpt, version, podmanProfile) || h.RestartPolicy?.Name !== 'no'
     || (podman ? !same(h.Binds, binds) : !noValues(h.Binds))
@@ -106,11 +99,16 @@ function resources(instance, scope) {
 export function dockerBackend(instance, { imageDir, imageFile, runtime = desktopRuntime('docker'), idleMinutes = () => 480, maxInstances = () => 2, desktopLimits = () => defaultDesktopLimits }) {
   const { name: sharedName } = resources(instance)
   const podman = runtime.name === 'podman'
+  const noSwapParent = runtime.name === 'cua-wsl' ? runtime.noSwapParent : undefined
   const seccompPath = join(dirname(imageDir), 'seccomp.json')
   const stableSeccompPath = join(dirname(imageFile), 'computer-seccomp.json')
   const podmanProfile = podman ? podmanProfilePath(stableSeccompPath) : undefined
-  const command = async (...args) => (await runtime.command(args)).stdout.trim()
-  const inspect = async (kind, id) => JSON.parse(await command(kind, 'inspect', id))[0]
+  const execute = async (signal, ...args) => {
+    signal?.throwIfAborted()
+    return (await runtime.command(args, { signal })).stdout.trim()
+  }
+  const command = (...args) => execute(undefined, ...args)
+  const inspect = async (kind, id, signal) => JSON.parse(await execute(signal, kind, 'inspect', id))[0]
   let daemon
   const desktops = new Map()
   let starting = Promise.resolve()
@@ -118,32 +116,39 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
   let checking
   let closed = false
 
-  async function verifyDaemon() {
-    const id = await runtime.verify()
+  async function verifyDaemon(signal, options) {
+    signal?.throwIfAborted()
+    const id = await runtime.verify(signal, options)
+    signal?.throwIfAborted()
     if (!id || (daemon && daemon !== id)) throw unsafe()
     if (podman && !isDeepStrictEqual(JSON.parse(await readFile(seccompPath, 'utf8')), seccomp)) throw unsafe()
     daemon = id
   }
 
-  async function verifyVolumes(scope, create) {
+  async function verifyVolumes(scope, create, signal) {
     const { mounts } = resources(instance, scope)
     if (create) {
-      const existing = (await command('volume', 'ls', '--format', '{{.Name}}')).split(/\r?\n/u)
+      const existing = (await execute(signal, 'volume', 'ls', '--format', '{{.Name}}')).split(/\r?\n/u)
       for (const { name } of mounts) {
-        if (!existing.includes(name)) await command('volume', 'create', '--label', `${label}=${instance}`, name)
+        if (!existing.includes(name)) await execute(signal, 'volume', 'create', '--label', `${label}=${instance}`, name)
       }
     }
-    const volumes = JSON.parse(await command('volume', 'inspect', ...mounts.map(mount => mount.name)))
+    const volumes = JSON.parse(await execute(signal, 'volume', 'inspect', ...mounts.map(mount => mount.name)))
     if (!Array.isArray(volumes) || volumes.length !== mounts.length || !mounts.every(({ name }) => volumes.some(info =>
       info.Name === name && info.Driver === 'local' && info.Scope === 'local' && noValues(info.Options) && info.Labels?.[label] === instance))) throw unsafe()
   }
 
-  async function verify({ id, imageId, version, scope }, replacing = false) {
-    await verifyDaemon()
-    await verifyVolumes(scope, false)
-    const info = await inspect('container', id)
+  async function verify(selected, replacing = false, signal) {
+    await verifyDaemon(signal)
+    const { scope } = selected
+    await verifyVolumes(scope, false, signal)
+    return verifyInstance(selected, replacing, signal)
+  }
+
+  async function verifyInstance({ id, imageId, version, scope }, replacing, signal) {
+    const info = await inspect('container', id, signal)
     const profile = replacing && podman ? previousProfile(info) ?? podmanProfile : podmanProfile
-    return verifyContainer(info, imageId, instance, id, version, scope, profile)
+    return verifyContainer(info, imageId, instance, id, version, scope, profile, noSwapParent)
   }
 
   // Podman records the old install path in inspect. Only replacement or status may accept it.
@@ -161,8 +166,8 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
     if (!isDeepStrictEqual(JSON.parse(await readFile(stableSeccompPath, 'utf8')), seccomp)) throw unsafe()
   }
 
-  async function containers(running = false) {
-    const list = await command('container', 'ls', ...(running ? [] : ['-a']), '--no-trunc', '--format', '{{.Names}}|{{.ID}}')
+  async function containers(running = false, signal) {
+    const list = await execute(signal, 'container', 'ls', ...(running ? [] : ['-a']), '--no-trunc', '--format', '{{.Names}}|{{.ID}}')
     return list.split(/\r?\n/u).filter(Boolean).flatMap(line => {
       const [name, id] = line.split('|')
       if (name !== sharedName && !name.startsWith(`${sharedName}-bot-`)) return []
@@ -182,10 +187,13 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
     return record
   }
 
-  async function currentImage() {
+  async function currentImage(signal) {
     const record = await imageRecord()
     if (!record || record.version !== imageVersion) throw missingImage()
-    const image = await inspect('image', record.id).catch(() => { throw missingImage() })
+    const image = await inspect('image', record.id, signal).catch(error => {
+      if (commandFailed(error, undefined, /\bno such image\b/iu)) throw missingImage()
+      throw error
+    })
     const id = podman ? canonicalImageId(image?.Id) : image?.Id
     if (id !== record.id || image.Config?.Labels?.[imageLabel] !== imageVersion || image.Os !== 'linux' || image.Architecture !== 'amd64') throw unsafe()
     return id
@@ -193,11 +201,14 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
 
   async function build(rebuild, signal, report) {
     report?.('checking-runtime')
-    await verifyDaemon()
+    await verifyDaemon(signal)
     const old = await imageRecord()
     const existing = await containers()
     if (existing.length && !old) throw unsafe()
-    if (!rebuild && old?.version === imageVersion && await currentImage().then(() => true, () => false)) return
+    if (!rebuild && old?.version === imageVersion && await currentImage(signal).then(() => true, error => {
+      if (error.code === 'CUA_IMAGE_MISSING') return false
+      throw error
+    })) return
     if (existing.length && !rebuild) throw new Error('Rebuild the private desktop to replace its existing container.')
     const selected = existing.map(entry => ({ ...entry, imageId: old.id, version: old.version }))
     const checked = await Promise.all(selected.map(desktop => verify(desktop, true)))
@@ -208,21 +219,29 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
     const iidFile = `${imageFile}.${randomUUID()}`
     try {
       const progress = podman ? ['--format', 'docker'] : ['--progress', 'plain']
-      report?.('building-image')
       const onOutput = imageBuildReporter(report)
-      await runtime.command(['build', '--platform', 'linux/amd64', ...progress, '--iidfile', iidFile, imageDir],
-        { signal, timeout: 15 * 60_000, maxBuffer: 4 * 1024 * 1024, onOutput }).catch(error => {
+      const options = { signal, timeout: 15 * 60_000, maxBuffer: 4 * 1024 * 1024, onOutput }
+      const buildResult = runtime.importImage ? runtime.importImage(imageDir, { ...options, report }) : (async () => {
+        report?.('building-image')
+        await runtime.command(['build', '--platform', 'linux/amd64', ...progress, '--iidfile', iidFile, imageDir], options)
+        return (await readFile(iidFile, 'utf8')).trim()
+      })()
+      const result = await buildResult.catch(error => {
         if (signal.aborted) throw signal.reason
         if (error.killed) throw new Error('Preparing the private desktop timed out.')
-        throw new Error('Could not build the private desktop image. Check the desktop runtime and its network connection.')
+        if (error.code === 'CUA_RUNTIME_UNAVAILABLE') throw error
+        if (runtime.importImage) throw new Error(error.message.startsWith('The bundled private desktop image')
+          ? error.message : 'Could not import the private desktop image. Check the desktop runtime and available disk space.', { cause: error })
+        throw new Error('Could not build the private desktop image. Check the desktop runtime and its network connection.', { cause: error })
       })
       signal.throwIfAborted()
       report?.('checking-image')
-      await verifyDaemon()
-      const result = (await readFile(iidFile, 'utf8')).trim()
-      const built = podman ? canonicalImageId(result) : result
+      // WSL can stay busy flushing the unpacked image after image load has exited.
+      const checkOptions = runtime.importImage ? { timeout: cuaImageVerificationTimeout } : undefined
+      await verifyDaemon(signal, checkOptions)
+      const built = canonicalImageId(result)
       if (!imageIdPattern.test(built)) throw unsafe()
-      const image = await inspect('image', built)
+      const image = JSON.parse((await runtime.command(['image', 'inspect', built], { signal, ...checkOptions })).stdout)[0]
       const id = podman ? canonicalImageId(image?.Id) : image?.Id
       if (id !== built || image.Config?.Labels?.[imageLabel] !== imageVersion
         || image.Os !== 'linux' || image.Architecture !== 'amd64') throw unsafe()
@@ -243,40 +262,44 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
     report?.('checking-container')
     const { scope } = state
     const { name, mounts } = resources(instance, scope)
-    await verifyDaemon()
-    const imageId = await currentImage()
-    const existing = (await containers()).find(entry => entry.scope === scope)?.id
+    await verifyDaemon(signal)
+    const imageId = await currentImage(signal)
+    const existing = (await containers(false, signal)).find(entry => entry.scope === scope)?.id
     if (expectedId && existing !== expectedId) throw desktopChanged()
-    const info = existing && verifyContainer(await inspect('container', existing), imageId, instance, existing, imageVersion, scope, podmanProfile)
+    const info = existing && verifyContainer(await inspect('container', existing, signal), imageId, instance, existing, imageVersion, scope, podmanProfile, noSwapParent)
     if (runningOnly && !info?.State.Running) throw new Error('The private desktop is stopped.')
-    if (scope !== undefined && !info?.State.Running && (await containers(true)).filter(entry => entry.scope !== undefined).length >= maxInstances()) {
+    if (scope !== undefined && !info?.State.Running && (await containers(true, signal)).filter(entry => entry.scope !== undefined).length >= maxInstances()) {
       throw new Error('All private desktops are in use. Stop an idle desktop or increase the instance limit in Settings.')
     }
     signal.throwIfAborted()
     const desired = desktopLimits()
     if (!validDesktopLimits(desired)) throw unsafe()
     if (!existing) report?.('creating-container')
-    await verifyVolumes(scope, !existing)
+    await verifyVolumes(scope, !existing, signal)
     if (!isDeepStrictEqual(JSON.parse(await readFile(seccompPath, 'utf8')), seccomp)) throw unsafe()
-    if (podman) await preparePodmanProfile()
-    const id = existing ?? await command('container', 'create', '--name', name, '--label', `${label}=${instance}`,
+    if (!existing && podman) await preparePodmanProfile()
+    if (!existing && noSwapParent) await runtime.stageSeccomp(Readable.from([JSON.stringify(seccomp)]), signal)
+    const id = existing ?? await execute(signal, 'container', 'create', '--name', name, '--label', `${label}=${instance}`,
       '--network', 'none', '--ipc', 'private', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-      '--security-opt', `seccomp=${podman ? stableSeccompPath : seccompPath}`,
+      '--security-opt', `seccomp=${runtime.seccompPath ?? (podman ? stableSeccompPath : seccompPath)}`,
+      ...(noSwapParent ? ['--cgroup-parent', noSwapParent] : []),
       '--tmpfs', `/tmp:${temporaryFiles}${podman ? ',notmpcopyup' : ''}`, ...resourceArgs(desired), '--pids-limit', '384', '--init', '--restart', 'no',
       ...mounts.flatMap(volume => ['--mount', `type=volume,source=${volume.name},target=${volume.path}`]), imageId)
     const selected = { id, imageId, scope }
-    let checked = await verify(selected)
+    let checked = info || await verifyInstance(selected, false, signal)
     signal.throwIfAborted()
     if (!checked.State.Running) {
       if (runningOnly) throw new Error('The private desktop is stopped.')
-      const matches = config => isDeepStrictEqual(inspectDesktopLimits(config, podman), { ...desired, noSwap: true })
+      const matches = config => isDeepStrictEqual(inspectDesktopLimits(config, podman, noSwapParent), { ...desired, noSwap: true })
       const updating = existing && !matches(checked.HostConfig)
       if (updating) {
         report?.('updating-resources')
-        await command('update', ...resourceArgs(desired), id).catch(cause => {
+        await execute(signal, 'update', ...resourceArgs(desired), id).catch(cause => {
+          signal.throwIfAborted()
+          if (cause.code === 'CUA_RUNTIME_UNAVAILABLE') throw cause
           throw new Error('Could not apply the desktop resource limits. Check the available CPU and memory in the desktop runtime.', { cause })
         })
-        checked = await verify(selected)
+        checked = await verifyInstance(selected, false, signal)
         if (checked.State.Running) throw unsafe()
       }
       // Podman reports the previous limits for an exited container until it starts again.
@@ -284,15 +307,16 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
       signal.throwIfAborted()
       state.desktop = selected
       report?.('starting-container')
-      await command('container', 'start', id)
       try {
-        const started = await verify(selected)
+        await execute(signal, 'container', 'start', id)
+        const started = await verifyInstance(selected, false, signal)
         if (!started.State.Running || !matches(started.HostConfig)) {
           throw new Error('The desktop runtime did not apply the requested resource limits.')
         }
       } catch (error) {
-        await command('container', 'stop', '--time', '3', id)
-        state.desktop = undefined
+        if (!signal.aborted && error.code !== 'CUA_RUNTIME_UNAVAILABLE') {
+          await execute(signal, 'container', 'stop', '--time', '3', id).catch(() => {})
+        }
         throw error
       }
     }
@@ -329,18 +353,19 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
     if (failed) throw failed.reason
   }
 
-  async function managedDesktops(running) {
-    try { await verifyDaemon() } catch (error) {
+  async function managedDesktops(running, signal) {
+    try { await verifyDaemon(signal) } catch (error) {
       if (error.code === 'CUA_RUNTIME_STOPPED' && ![...desktops.values()].some(state => state.desktop)) return []
       throw error
     }
-    const entries = await containers(running)
+    const entries = await containers(running, signal)
     if (!entries.length) return []
     const record = await imageRecord()
     if (!record) throw unsafe()
     return Promise.all(entries.map(async entry => {
       const selected = { ...entry, imageId: record.id, version: record.version }
-      const info = await verify(selected)
+      await verifyVolumes(selected.scope, false, signal)
+      const info = await verifyInstance(selected, false, signal)
       return { ...selected, running: info.State.Running === true }
     }))
   }
@@ -377,53 +402,71 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
     desktops.delete(key)
   }
 
-  async function open(_selection, signal, operator, runningOnly = false, report, expectedId) {
-    const scope = privateDesktopScope(operator) ?? undefined
-    if (!desktops.has(scope)) desktops.set(scope, { scope })
-    const state = desktops.get(scope)
+  function reserve(scope) {
+    const state = desktops.get(scope) ?? { scope }
     if (closed || building || state.active) throw new Error('The private desktop is unavailable while it is being prepared.')
+    desktops.set(scope, state)
     clearTimeout(state.idleTimer)
     state.active = true
+    return state
+  }
+
+  function release(state) {
+    state.active = false
+    scheduleIdle(state)
+  }
+
+  async function startReady(state, signal, runningOnly, report, expectedId) {
+    await state.stopping
+    const initializing = starting.then(() => start(state, signal, runningOnly, report, expectedId))
+    starting = initializing.catch(() => {})
+    const selected = await initializing
+    report?.('waiting-desktop')
+    for (let attempt = 0; ; attempt++) {
+      signal.throwIfAborted()
+      if (await execute(signal, 'exec', selected.id, '/bin/sh', '-c', desktopReady).then(() => true, error => {
+        // WSL can prepend host diagnostics to the guest's stderr even when it ran normally.
+        if (commandFailed(error, 43, /(?:^|\n)Desktop window is not ready\.\s*$/u)) return false
+        throw error
+      })) return selected
+      if (attempt >= 30) throw new Error('The private desktop did not finish loading. Try refreshing the desktop.')
+      await sleep(300, undefined, { signal })
+    }
+  }
+
+  async function open(_selection, signal, operator, runningOnly = false, report, expectedId) {
+    const state = reserve(privateDesktopScope(operator) ?? undefined)
     try {
-      await state.stopping
-      const initializing = starting.then(() => start(state, signal, runningOnly, report, expectedId))
-      starting = initializing.catch(() => {})
-      const selected = await initializing
+      const selected = await startReady(state, signal, runningOnly, report, expectedId)
       const { id } = selected
-      report?.('waiting-desktop')
-      for (let attempt = 0; ; attempt++) {
-        signal.throwIfAborted()
-        if (await command('exec', id, '/bin/sh', '-c', desktopReady).then(() => true, () => false)) break
-        if (attempt >= 30) throw new Error('The private desktop did not finish loading. Try refreshing the desktop.')
-        await sleep(300, undefined, { signal })
-      }
       report?.('connecting-driver')
       const { binary, prefix } = await runtime.connect()
       signal.throwIfAborted()
       const connection = openMcp(binary, [...prefix, 'exec', '-i', '--env', 'CUA_DRIVER_RS_TELEMETRY_ENABLED=0', id,
         '/opt/venv/bin/cua-driver', 'mcp', '--direct', '--embedded'], { env: runtime.env })
       const driver = await createDriver(connection, { signal, guard: async () => {
-        if (!(await verify(selected)).State.Running) throw new Error('The private desktop is stopped.')
+        if (!(await verify(selected, false, signal)).State.Running) throw new Error('The private desktop is stopped.')
       } })
       let live
       return {
+        id,
         run: driver.run,
         async openLive(port) {
-          if (live || !(await verify(selected)).State.Running) throw new Error('The private desktop is unavailable.')
+          if (live || !(await verify(selected, false, signal)).State.Running) throw new Error('The private desktop is unavailable.')
           signal.throwIfAborted()
           live = openLiveDesktop({ binary, prefix, id, env: runtime.env, port, signal })
           return live.done
         },
         async close() {
-          try { await Promise.all([driver.close(), live?.close()]) } finally { state.active = false; scheduleIdle(state) }
+          try { await Promise.all([driver.close(), live?.close()]) } finally { release(state) }
         },
       }
     } catch (error) {
       try {
         // A view can close while its driver is opening. Its lease ends, but the desktop keeps running.
-        if (!signal.aborted && !runningOnly) await stop(state)
-      } catch { throw new AggregateError([error], 'The private desktop could not be stopped.') }
-      finally { state.active = false; scheduleIdle(state) }
+        if (!signal.aborted && !runningOnly && error.code !== 'CUA_RUNTIME_UNAVAILABLE') await stop(state)
+      } catch (cleanup) { console.error(cleanup.message) }
+      finally { release(state) }
       throw error
     }
   }
@@ -431,11 +474,12 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
   async function watchFrame(operator, id, signal) {
     if (closed || building || !containerIdPattern.test(id)) throw desktopChanged()
     signal.throwIfAborted()
-    await verifyDaemon()
+    await verifyDaemon(signal)
     const record = await imageRecord()
     if (!record) throw desktopChanged()
     const selected = { id, scope: privateDesktopScope(operator) ?? undefined, imageId: record.id, version: record.version }
-    if (!(await verify(selected)).State.Running) throw desktopChanged()
+    await verifyVolumes(selected.scope, false, signal)
+    if (!(await verifyInstance(selected, false, signal)).State.Running) throw desktopChanged()
     signal.throwIfAborted()
     // The capture process has no input channel and does not compete with the Bot's driver lease.
     const { stdout } = await runtime.command(['exec', id, '/usr/bin/ffmpeg', '-v', 'error', '-nostdin', '-f', 'x11grab',
@@ -452,23 +496,29 @@ export function dockerBackend(instance, { imageDir, imageFile, runtime = desktop
   async function startAndObserve(operator, { checkOnly = false, runningOnly = false, report } = {}) {
     if (closed || checking || building) throw new Error('The private desktop is unavailable while it is being prepared.')
     const abort = new AbortController()
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(65_000)])
+    const timeout = AbortSignal.timeout(65_000)
+    const signal = AbortSignal.any([abort.signal, timeout])
     const done = (async () => {
       const scope = privateDesktopScope(operator) ?? undefined
-      const wasRunning = checkOnly && (await managedDesktops(true)).some(entry => entry.scope === scope)
+      const running = checkOnly && (await managedDesktops(true, signal)).find(entry => entry.scope === scope && entry.running)
       signal.throwIfAborted()
-      const driver = await open(undefined, signal, operator, runningOnly || wasRunning, report)
+      const state = reserve(scope)
       try {
+        const selected = await startReady(state, signal, runningOnly || Boolean(running), report, running?.id)
         report?.('capturing-frame')
-        return await driver.run({ kind: 'observe' })
+        const image = await watchFrame(operator, selected.id, signal)
+        return checkOnly || runningOnly ? image : { id: selected.id, scope: scope ?? null, image }
       } finally {
-        try { await driver.close() } finally {
-          if (checkOnly && !wasRunning) await stop(desktops.get(scope))
-        }
+        try {
+          if (checkOnly && !running) await stop(state)
+        } finally { release(state) }
       }
     })()
     checking = { abort, done }
-    try { return await done } finally { checking = undefined }
+    try { return await done } catch (error) {
+      if (timeout.aborted && signal.reason === timeout.reason) throw new Error('Starting the private desktop timed out. Try again in a moment.')
+      throw error
+    } finally { checking = undefined }
   }
 
   return {

@@ -3,6 +3,7 @@ import { readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join, win32 } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { cuaRuntime } from './cua-runtime.mjs'
 
 const exec = promisify(execFile)
 const machineName = 'ds-bot-cua'
@@ -61,7 +62,10 @@ export function podmanProfilePath(file) {
   return `/mnt/${path[0].toLowerCase()}${path.slice(2)}`
 }
 
-export function desktopRuntime(name, { run = exec, locatePodman = findPodman, pause = sleep } = {}) {
+export function desktopRuntime(name, { run, locatePodman = findPodman, pause = sleep, computerDir, cuaHome } = {}) {
+  if (name === 'cua-wsl') return cuaRuntime(join(computerDir, 'image'), cuaHome, { run, pause })
+  run ??= exec
+  if (name !== 'docker' && name !== 'podman') throw new Error('Unknown private desktop runtime.')
   const podman = name === 'podman'
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DOCKER_|BUILDKIT_|CONTAINER_|CONTAINERS_|PODMAN_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$)/iu.test(key)))
   if (podman) env.CONTAINERS_MACHINE_PROVIDER = 'wsl'
@@ -218,9 +222,10 @@ export function desktopRuntime(name, { run = exec, locatePodman = findPodman, pa
 export async function privateDesktopRuntime(imageFile) {
   try {
     const record = JSON.parse(await readFile(imageFile, 'utf8'))
-    return record?.runtime === 'podman' ? 'podman' : 'docker'
+    if (record?.runtime === 'cua-wsl' || record?.runtime === 'podman') return record.runtime
+    return 'docker'
   } catch (error) {
     // An unreadable record could belong to an existing Docker desktop.
-    return error.code === 'ENOENT' ? 'podman' : 'docker'
+    return error.code === 'ENOENT' ? 'cua-wsl' : 'docker'
   }
 }
