@@ -279,6 +279,12 @@ var ZH = {
   "This DSH cannot set up model providers.": "这个 DSH 不能设置模型服务商。",
   "This DSH cannot set up model providers": "这个 DSH 不能设置模型服务商",
   "Model providers · {count}": "模型服务商 · {count}",
+  "Image input": "图片输入",
+  "Model for image input": "设置图片输入的模型",
+  "Image input for {model}": "{model} 的图片输入",
+  "Enable only if this provider accepts images for the selected model.": "请确认服务商的这条模型路由支持图片后再开启。",
+  "Choose whether to enable image input": "请选择是否启用图片输入",
+  "Image input can only be changed for a configured custom model": "只能修改已配置的自定义模型的图片输入能力",
   "Add a provider": "添加服务商",
   "Needs an API key": "需要 API key",
   "Key set": "已设置 key",
@@ -16837,6 +16843,7 @@ function ProviderRow({ provider, apply: apply2, actions, open, onToggle }) {
           provider.models.length > shown.length ? (0, import_react44.createElement)("span", { className: "bt-set-hint" }, t("and {count} more", { count: provider.models.length - shown.length })) : null
         )
       ) : null,
+      provider.imageInput?.length ? (0, import_react44.createElement)(ImageInputEditor, { provider, apply: apply2, actions }) : null,
       provider.removable ? (0, import_react44.createElement)(
         "div",
         { className: "bt-secret-row-actions" },
@@ -16847,6 +16854,37 @@ function ProviderRow({ provider, apply: apply2, actions, open, onToggle }) {
         ] : (0, import_react44.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-secret-danger", onClick: () => setConfirm(true) }, (0, import_react44.createElement)(TrashIcon), t("Remove provider"))
       ) : null
     ) : null
+  );
+}
+function ImageInputEditor({ provider, apply: apply2, actions }) {
+  const [selected, setSelected] = (0, import_react44.useState)("");
+  const [saving, setSaving] = (0, import_react44.useState)(false);
+  const model = provider.imageInput.find((item) => item.id === selected) ?? provider.imageInput[0];
+  const setEnabled = async (enabled) => {
+    setSaving(true);
+    try {
+      await apply2(actions.setProviderImageInput({ provider: provider.id, model: model.id, enabled }));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (0, import_react44.createElement)(
+    "div",
+    { className: "bt-secret-edit-block" },
+    (0, import_react44.createElement)("div", { className: "bt-secret-edit-label" }, t("Image input")),
+    (0, import_react44.createElement)(
+      "div",
+      { className: "bt-secret-inline bt-provider-image-input" },
+      (0, import_react44.createElement)("select", {
+        className: "bt-input",
+        "aria-label": t("Model for image input"),
+        value: model.id,
+        disabled: saving,
+        onChange: (event) => setSelected(event.target.value)
+      }, provider.imageInput.map((item) => (0, import_react44.createElement)("option", { key: item.id, value: item.id }, item.name === item.id ? item.id : `${item.name} (${item.id})`))),
+      (0, import_react44.createElement)(Switch, { label: t("Image input for {model}", { model: model.name }), on: model.enabled, disabled: saving, onChange: setEnabled })
+    ),
+    (0, import_react44.createElement)("div", { className: "bt-set-hint" }, t("Enable only if this provider accepts images for the selected model."))
   );
 }
 function KeyEditor({ provider, apply: apply2, actions }) {
@@ -17020,6 +17058,7 @@ var PROVIDERS_CSS = `
 .bt-provider .bt-secret-field>svg,.bt-provider-form .bt-secret-field>svg{flex:none;color:var(--bt-ink-3)}
 .bt-provider-models{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .bt-provider-models .bt-tag{max-width:220px}
+.bt-provider-image-input select{flex:1;min-width:0}
 .bt-provider-add{gap:12px;animation:bt-q-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} backwards,bt-veil-in .2s ease-out backwards}
 .bt-provider-add .bt-seg{align-self:flex-start}
 .bt-provider-add .bt-seg button{flex:none;padding:0 14px;white-space:nowrap}

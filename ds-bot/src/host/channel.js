@@ -200,6 +200,8 @@ export function install(rt) {
           return ok(await rt.providersView())
         case 'provider-add':
           return ok(await rt.addProvider(body))
+        case 'provider-image-input':
+          return ok(await rt.setProviderImageInput(body))
         case 'provider-models':
           return ok(await rt.discoverModels(body))
         case 'provider-remove':

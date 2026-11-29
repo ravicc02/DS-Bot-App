@@ -65,6 +65,10 @@ export function install(rt) {
   const profileOf = (entry, map, layer = 'value') => entry.settingsPath.reduce((value, key) => value?.[key], map.get(entry.settingsNs)?.[layer])
   const refOf = profile => (typeof profile?.apiKeyEnv === 'string' && profile.apiKeyEnv !== '' ? profile.apiKeyEnv : undefined)
   const entryOf = provider => ctx.llm.listConfigurableProviders().find(entry => entry.provider === provider)
+  const editableModels = (entry, map) => entry?.settingsNs === PI_AI && entry.declared === true
+    ? profileOf(entry, map, 'user')?.models
+    : undefined
+  const imageEnabled = (model, profile) => (model.input ?? profile.defaultInput)?.includes('image') === true
 
   // Per provider route, the credential its DSH settings name as its API key. A
   // provider with none authenticates some other way.
@@ -109,7 +113,8 @@ export function install(rt) {
       }
       const ref = refOf(profile)
       const models = catalog.filter(model => model.provider === entry.provider).map(model => ({ ref: model.ref, name: model.name }))
-      if (ref === undefined && models.length === 0 && entry.error === undefined) continue
+      const editable = editableModels(entry, map)
+      if (ref === undefined && models.length === 0 && !editable?.length && entry.error === undefined) continue
       const info = ref === undefined ? undefined : await found.credentials.describe(ref).catch(() => undefined)
       providers.push({
         id: entry.provider,
@@ -118,6 +123,9 @@ export function install(rt) {
         key: ref === undefined ? null : { configured: info?.configured === true, writable: info?.writable !== false },
         removable: entry.settingsNs === PI_AI && profileOf(entry, map, 'user') !== undefined && profileOf(entry, map, 'base') === undefined,
         custom: entry.declared === true,
+        ...(editable?.length ? { imageInput: editable.map(model => ({
+          id: model.id, name: model.name ?? model.id, enabled: imageEnabled(model, profile),
+        })) } : {}),
         ...(entry.error ? { error: entry.error } : {}),
       })
     }
@@ -172,6 +180,24 @@ export function install(rt) {
     return providersView()
   }
 
+  async function setProviderImageInput({ provider, model, enabled }) {
+    if (typeof enabled !== 'boolean') throw invalid('Choose whether to enable image input')
+    const { settings } = usable()
+    const map = sections(settings)
+    const entry = entryOf(provider)
+    const models = editableModels(entry, map)
+    const index = models?.findIndex(item => item.id === model) ?? -1
+    if (index < 0) throw invalid('Image input can only be changed for a configured custom model')
+    const profile = profileOf(entry, map)
+    if (imageEnabled(models[index], profile) !== enabled) {
+      await settings.mutate(PI_AI, [{
+        op: 'set', path: [...entry.settingsPath, 'models', String(index), 'input'], value: enabled ? ['text', 'image'] : ['text'],
+      }], map.get(PI_AI).revision)
+      rt.dropCatalog()
+    }
+    return providersView()
+  }
+
   function customProfile(body) {
     if (!PROTOCOLS.includes(body.api)) throw invalid(`The protocol must be one of ${PROTOCOLS.join(', ')}`)
     const models = Array.isArray(body.models) ? body.models.slice(0, MAX_MODELS).map(modelEntry) : []
@@ -222,5 +248,5 @@ export function install(rt) {
     return providersView()
   }
 
-  Object.assign(rt, { keyRefs, missingKeys, providersView, setProviderKey, clearProviderKey, addProvider, discoverModels, removeProvider })
+  Object.assign(rt, { keyRefs, missingKeys, providersView, setProviderKey, clearProviderKey, addProvider, setProviderImageInput, discoverModels, removeProvider })
 }
