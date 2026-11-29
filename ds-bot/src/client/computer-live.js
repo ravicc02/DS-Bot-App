@@ -4,7 +4,7 @@ import loadRfb from 'ds-bot-desktop-client'
 import { t } from './i18n.js'
 import { ChevronLeftIcon, ChevronRightIcon } from './icons.js'
 
-function desktopChannel(bridge, conversation, display) {
+function desktopChannel(bridge, conversation, display, lease) {
   let transport
   const channel = {
     readyState: 'connecting', protocol: '', binaryType: 'arraybuffer',
@@ -22,7 +22,7 @@ function desktopChannel(bridge, conversation, display) {
       queueMicrotask(() => channel.onclose?.({ code: 1000, reason: '' }))
     },
   }
-  transport = bridge.live(conversation, display, bytes => {
+  transport = bridge.live(conversation, display, lease, bytes => {
     if (channel.readyState === 'closed') return
     if (channel.readyState === 'connecting') {
       channel.readyState = 'open'
@@ -76,7 +76,7 @@ function typeOnDesktop(client, text) {
   }
 }
 
-export function LiveDesktop({ bridge, conversation, display, onDisconnect, renderToolbar }) {
+export function LiveDesktop({ bridge, conversation, display, lease, onDisconnect, renderToolbar }) {
   const screen = useRef(null)
   const inputClient = useRef(null)
   const disconnected = useRef(onDisconnect)
@@ -116,12 +116,12 @@ export function LiveDesktop({ bridge, conversation, display, onDisconnect, rende
       clearTimeout(deadline)
       if (event?.type !== 'disconnect') client?.disconnect()
       channel?.close()
-      disconnected.current()
+      disconnected.current(lease)
     }
     const deadline = setTimeout(lost, 30_000)
     void loadRfb().then(RFB => {
       if (signal.aborted) return
-      channel = desktopChannel(bridge, conversation, display)
+      channel = desktopChannel(bridge, conversation, display, lease)
       client = new RFB(element, channel)
       client.scaleViewport = true
       client.background = 'var(--bt-main)'
@@ -153,7 +153,7 @@ export function LiveDesktop({ bridge, conversation, display, onDisconnect, rende
       client?.disconnect()
       channel?.close()
     }
-  }, [bridge, conversation, display])
+  }, [bridge, conversation, display, lease])
   const sendText = connected ? text => {
     const client = inputClient.current
     if (!client) return false

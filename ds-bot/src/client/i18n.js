@@ -189,7 +189,6 @@ const ZH = {
   "Select": "选择",
   "Open this conversation to use the computer.": "打开此对话后即可使用电脑。",
   "Desktop screenshot": "桌面截图",
-  "Refresh preview": "刷新预览",
   "Open desktop viewer": "打开桌面查看器",
   "Stop computer control": "停止电脑操控",
   "Working…": "正在处理…",

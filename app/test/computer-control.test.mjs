@@ -314,7 +314,7 @@ test('local takeover reserves the desktop for physical input and releases the fi
   assert.deepEqual(await action('next'), { waiting: true, position: 1 })
   await assert.rejects(service.inline(conversation, 'input', { kind: 'key', key: 'tab' }, display), /control ended/u)
   assert.equal((await service.inline(conversation, 'observe', undefined, display)).preview, image)
-  assert.equal((await service.inline(conversation, 'hand-back', undefined, display)).status, 'idle')
+  assert.equal((await service.inline(conversation, 'hand-back', (await service.inline(conversation, 'status')).userLease, display)).status, 'idle')
   assert.equal(await action('next'), image)
 })
 
@@ -356,7 +356,7 @@ test('the Bot waits for an inline preview to release the driver after hand-back'
   const { display } = await service.inline(bot.conversation, 'status')
   await service.inline(bot.conversation, 'take', undefined, display)
   await service.inline(bot.conversation, 'observe', undefined, display)
-  const handBack = service.inline(bot.conversation, 'hand-back', undefined, display)
+  const handBack = service.inline(bot.conversation, 'hand-back', (await service.inline(bot.conversation, 'status')).userLease, display)
   await closeStarted.promise
   assert.deepEqual(await bot.action('cancelled'), { waiting: true, position: 1 })
   assert.deepEqual(await bot.action('next'), { waiting: true, position: 2 })
@@ -390,6 +390,78 @@ test('overlapping requests share the in-flight frame for the same operator', asy
   assert.ok(frames.every(frame => frame.preview === image && frame.status === 'user'))
 })
 
+test('closing an old live stream cannot release a later takeover', async t => {
+  const streams = []
+  const connected = controllable()
+  const service = createComputerService({ 'private-desktop': {
+    async open() {
+      const done = controllable()
+      streams.push(done)
+      return { run: async () => image, openLive: () => { connected.resolve(); return done.promise }, close: async () => {} }
+    },
+  } }, async () => true)
+  t.after(async () => { for (const stream of streams) stream.resolve(); await service.close() })
+  const { conversation } = await select(service)
+  const { display } = await service.inline(conversation, 'status')
+  const first = await service.inline(conversation, 'take', undefined, display)
+  const oldPort = new EventEmitter()
+  const oldStream = service.live(conversation, display, first.userLease, oldPort)
+  await connected.promise
+  await service.inline(conversation, 'hand-back', first.userLease, display)
+  const second = await service.inline(conversation, 'take', undefined, display)
+  assert.notEqual(second.userLease, first.userLease)
+  await assert.rejects(service.live(conversation, display, first.userLease, new EventEmitter()), /control ended/u)
+  const action = { kind: 'type', text: 'private desktop fixture' }
+  await assert.rejects(service.inline(conversation, 'input', { lease: first.userLease, action }, display), /control ended/u)
+  oldPort.emit('close')
+  streams[0].resolve()
+  await oldStream
+  const status = await service.inline(conversation, 'hand-back', first.userLease, display)
+  assert.equal(status.userLease, second.userLease)
+  assert.equal(status.status, 'user')
+  await service.inline(conversation, 'input', { lease: second.userLease, action }, display)
+  assert.equal((await service.inline(conversation, 'hand-back', second.userLease, display)).status, 'idle')
+})
+
+test('private preview watches the current Bot without acquiring a lease or crossing conversations', async t => {
+  const frame = controllable()
+  const watching = controllable()
+  const nextImage = { ...image, data: 'live-preview' }
+  let actions = 0
+  let captures = 0
+  const service = createComputerService({ 'private-desktop': {
+    async open() { return { run: async () => { actions++; return image }, close: async () => {} } },
+    watchRunningFrame(_scope, _id, signal) {
+      captures++
+      if (captures === 1) return Promise.resolve(nextImage)
+      watching.resolve(signal)
+      return frame.promise
+    },
+  } }, async () => true)
+  t.after(async () => { frame.resolve(nextImage); await service.close() })
+  const current = await select(service, 'room-one')
+  const other = await select(service, 'room-two')
+  const { display } = await service.inline(current.conversation, 'status')
+  const otherDisplay = (await service.inline(other.conversation, 'status')).display
+  await current.action('turn')
+  const live = await service.inline(current.conversation, 'observe', undefined, display)
+  assert.equal(live.preview, nextImage)
+  assert.equal(live.status, 'bot')
+  assert.equal(actions, 1)
+  assert.deepEqual(await other.action('next'), { waiting: true, position: 1 })
+  assert.equal((await service.inline(other.conversation, 'observe', undefined, otherDisplay)).preview, undefined)
+  assert.equal(captures, 1)
+  const pending = service.inline(current.conversation, 'observe', undefined, display)
+  const signal = await watching.promise
+  assert.equal((await service.inline(current.conversation, 'hand-back', undefined, display)).status, 'bot')
+  assert.equal(signal.aborted, true)
+  await current.action('turn')
+  frame.resolve(nextImage)
+  assert.equal((await pending).preview, image)
+  await current.end('turn')
+  assert.equal(await other.action('next'), image)
+})
+
 test('inline preview interruptions do not report a driver failure', async t => {
   let started = controllable()
   const service = fixture(t, { run: (_input, signal) => new Promise((_resolve, reject) => {
@@ -401,7 +473,7 @@ test('inline preview interruptions do not report a driver failure', async t => {
   await service.inline(bot.conversation, 'take', undefined, display)
   const refresh = service.inline(bot.conversation, 'observe', undefined, display)
   await started.promise
-  await service.inline(bot.conversation, 'hand-back', undefined, display)
+  await service.inline(bot.conversation, 'hand-back', (await service.inline(bot.conversation, 'status')).userLease, display)
   assert.equal((await refresh).preview, undefined)
 
   started = controllable()
@@ -650,7 +722,7 @@ test('two desktops provide read-only frames during Bot use and wait for the prev
   const first = await service.workspaceControl('workspace', 0, 'take')
   await assert.rejects(bot.action('turn'), /control ended/u)
   await assert.rejects(service.inline(first.conversation, 'observe', undefined, first.display), /control ended/u)
-  const releasing = service.workspaceControl('workspace', 0, 'hand-back')
+  const releasing = service.workspaceControl('workspace', 0, 'hand-back', first.userLease)
   await assert.rejects(service.workspaceControl('workspace', 1, 'take'), /Hand back/u)
   draining.resolve()
   await releasing

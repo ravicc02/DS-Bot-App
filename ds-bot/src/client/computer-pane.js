@@ -16,8 +16,7 @@ const STATE = {
   idle: 'Ready', bot: 'Bot has control', user: 'You have control', viewer: 'Refreshing',
   busy: 'In use by another conversation', stopping: 'Releasing control', unavailable: 'Unavailable',
 }
-const OBSERVABLE = ['idle', 'user']
-const PREVIEW_INTERVAL = 3000
+const PREVIEW_INTERVAL = 1000
 const PREVIEW_RETRY_INTERVAL = 5000
 
 function DesktopTextEntry({ sendText }) {
@@ -44,6 +43,8 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
   const [workspace, setWorkspace] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
   const display = useRef()
+  const userLease = useRef()
+  const observed = useRef()
   const lifetime = useRef()
   const viewport = useRef(null)
 
@@ -54,37 +55,19 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
   }, [])
 
   function showWorkspace(open) {
-    if (lifetime.current) lifetime.current.workspace = open
+    if (lifetime.current) {
+      lifetime.current.workspace = open
+      lifetime.current.invalidateCapture()
+    }
     setWorkspace(open)
   }
 
   function show(value) {
     if (display.current !== value.display) setPreviewError('')
     display.current = value.display
+    userLease.current = value.userLease
+    observed.current = value
     setState(previous => ({ ...value, lastFrame: value.preview ?? value.lastPreview ?? (previous.display === value.display && value.display ? previous.lastFrame : undefined) }))
-  }
-
-  async function refreshPreview(value, current, force = false) {
-    const idle = value.status === 'idle' && !value.waiting
-    const localTakeover = value.target === 'local-desktop' && value.status === 'user'
-    if (!value.display || (!idle && !localTakeover)) return
-    const scope = lifetime.current
-    const schedule = scope.preview
-    if (!force && schedule?.display === value.display && performance.now() < schedule.after) return
-
-    let delay = PREVIEW_INTERVAL
-    const sameDisplay = () => current() && display.current === value.display
-    try {
-      const frame = await bridge.view(conversation, 'observe', undefined, value.display)
-      if (!frame || !sameDisplay()) return
-      show(frame)
-      if (frame.preview) setPreviewError('')
-    } catch (failure) {
-      delay = PREVIEW_RETRY_INTERVAL
-      if (sameDisplay()) setPreviewError(computerError(failure))
-    } finally {
-      if (sameDisplay()) scope.preview = { display: value.display, after: performance.now() + delay }
-    }
   }
 
   useLayoutEffect(() => {
@@ -92,6 +75,37 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
     const scope = { active: true, work: null, next: null }
     lifetime.current = scope
     display.current = undefined
+    userLease.current = undefined
+    observed.current = undefined
+    let capture
+    let schedule
+    let revision = 0
+    scope.invalidateCapture = () => { revision++; schedule = undefined }
+    const preview = async () => {
+      const value = observed.current
+      if (!scope.active || !scope.shown || scope.workspace || scope.work || capture || !value?.display) return
+      const userLocal = value.status === 'user' && value.target === 'local-desktop'
+      const privateBot = value.target === 'private-desktop' && value.status === 'bot'
+      if (!userLocal && !privateBot && (value.status !== 'idle' || value.waiting)) return
+      if (schedule?.display === value.display && performance.now() < schedule.after) return
+      const started = revision
+      const sameDisplay = () => scope.active && scope.shown && revision === started && display.current === value.display
+      let delay = PREVIEW_INTERVAL
+      capture = true
+      try {
+        const frame = await bridge.view(conversation, 'observe', undefined, value.display)
+        if (!sameDisplay() || !frame?.preview) return
+        setState(previous => previous.display === value.display && ['idle', 'bot', 'user'].includes(previous.status)
+          ? { ...previous, preview: frame.preview, lastFrame: frame.preview } : previous)
+        setPreviewError('')
+      } catch (failure) {
+        delay = PREVIEW_RETRY_INTERVAL
+        if (sameDisplay()) setPreviewError(computerError(failure))
+      } finally {
+        capture = false
+        if (sameDisplay()) schedule = { display: value.display, after: performance.now() + delay }
+      }
+    }
     const refresh = () => {
       if (scope.work || !scope.shown) return
       void run('poll', async current => {
@@ -99,7 +113,6 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
         if (!current()) return
         show(value)
         setError(previous => previous === t('Restore the app window to use computer control.') ? '' : previous)
-        if (!scope.workspace) await refreshPreview(value, current)
       })
     }
     const visibility = shown => {
@@ -108,11 +121,13 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
       if (shown) { refresh(); return }
       scope.work = null
       scope.next = null
-      scope.preview = undefined
+      scope.invalidateCapture()
       setPending('')
       setPlace(null)
       setError('')
       display.current = undefined
+      userLease.current = undefined
+      observed.current = undefined
       setPreviewError('')
       setState(previous => ({ privateMode: previous.privateMode }))
     }
@@ -131,12 +146,14 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
       documentVisibility()
     }
     const timer = setInterval(refresh, 1500)
+    const frames = setInterval(preview, 400)
     return () => {
       scope.active = false
       clearInterval(timer)
+      clearInterval(frames)
       unsubscribe?.()
       document.removeEventListener('visibilitychange', documentVisibility)
-      if (display.current) void bridge.view(conversation, 'hand-back', undefined, display.current).catch(() => {})
+      if (display.current) void bridge.view(conversation, 'hand-back', userLease.current, display.current).catch(() => {})
     }
   }, [bridge, conversation])
 
@@ -157,8 +174,11 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
     const work = { name }
     scope.work = work
     const current = () => scope.active && scope.work === work
-    if (name !== 'poll') setPending(name)
-    if (name !== 'poll') setError('')
+    if (name !== 'poll') {
+      scope.invalidateCapture()
+      setPending(name)
+      setError('')
+    }
     try { await operation(current) } catch (failure) {
       if (current()) {
         setError(computerError(failure))
@@ -181,7 +201,7 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
   const activePlace = desktopPlace ? (place === 'auto' && desktopPlace.id === 'private' ? 'auto' : desktopPlace.id)
     : place === 'off' ? 'off' : 'auto'
   const targetLabel = desktopPlace && t(group ? 'Shared group desktop' : desktopPlace.label)
-  const live = state.target === 'private-desktop' && state.status === 'user' && typeof bridge.live === 'function'
+  const live = state.target === 'private-desktop' && state.status === 'user' && state.userLease && typeof bridge.live === 'function'
   const busy = Boolean(pending)
   const status = pending === 'start' && !state.lastFrame ? 'Loading desktop…'
     : state.target ? STATE[state.status] ?? 'Unavailable'
@@ -195,13 +215,12 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
     if (!current()) return
     setPlace(workPlace)
     show(value)
-    await refreshPreview(value, current, true)
   }
 
   function selectPrivate(next, resume = false) {
     const scope = lifetime.current
     void run('start', async current => {
-      const readiness = await bridge.settings('readiness')
+      const readiness = await bridge.settings('readiness', 'conversation')
       if (!current()) return
       if (readiness !== 'prepared') {
         if (resume) throw new Error('Prepare the private desktop first.')
@@ -225,21 +244,16 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
     } else selectPrivate(next)
   }
 
-  function desktop(op, after) {
+  function desktop(op, after, lease = userLease.current) {
     const binding = display.current
     if (!binding) return
     const expected = current => current() && display.current === binding
     void run(op, async current => {
-      const value = await bridge.view(conversation, op, undefined, binding)
+      const value = await bridge.view(conversation, op, lease, binding)
       if (!expected(current)) return
       if (!value) return
       show(value)
       after?.()
-      if (op === 'observe' && value.preview) {
-        lifetime.current.preview = { display: binding, after: performance.now() + PREVIEW_INTERVAL }
-        setPreviewError('')
-      }
-      if (op === 'hand-back') await refreshPreview(value, current, true)
     })
   }
 
@@ -269,9 +283,11 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
         target(), state.target ? statusLabel() : null),
       h('div', { ref: viewport, className: 'bt-computer-viewport', 'data-takeover': state.status === 'user' || undefined },
         fullscreen && !live ? fullscreenToolbar() : null,
-        live ? h(LiveDesktop, { key: state.display, bridge, conversation, display: state.display,
+        live ? h(LiveDesktop, { key: state.userLease, bridge, conversation, display: state.display, lease: state.userLease,
           renderToolbar: fullscreen ? fullscreenToolbar : undefined,
-          onDisconnect: () => desktop('hand-back', () => setError(t('Desktop disconnected. Take control to reconnect.'))) })
+          onDisconnect: lease => {
+            if (lease === userLease.current) desktop('hand-back', () => setError(t('Desktop disconnected. Take control to reconnect.')), lease)
+          } })
           : state.lastFrame ? (() => {
             const preview = h('img', { className: 'bt-computer-preview', draggable: false,
               alt: t('Desktop screenshot'), src: `data:${state.lastFrame.mediaType};base64,${state.lastFrame.data}` })
@@ -284,7 +300,6 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
       state.target ? h('div', { className: 'bt-computer-actions bt-computer-screen-actions' },
         controlButton(),
         button('Full screen', toggleFullscreen, !state.lastFrame && !live),
-        live ? null : button('Refresh preview', () => desktop('observe'), busy || !OBSERVABLE.includes(state.status)),
         !group && bridge?.workspace && state.privateMode === 'per-bot' && state.target === 'private-desktop'
           ? button('Open two desktops', () => showWorkspace(true), busy || live) : null) : null,
       state.target === 'local-desktop' && state.status === 'user'

@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { installComputer } from '../src/host/computer/index.js'
 import { scopeComputerImages } from '../src/host/computer/images.js'
 
-function fixture(requestComputer) {
+function fixture(requestComputer, { delegateSelect = false } = {}) {
   const listeners = new Map()
   const calls = []
   const approvals = []
@@ -27,6 +27,7 @@ function fixture(requestComputer) {
     onReset: listener => { reset = listener },
     call: async request => {
       calls.push(request)
+      if (request.op === 'select' && !delegateSelect) return { target: request.token === 'local' ? 'local-desktop' : 'private-desktop' }
       if (requestComputer) return requestComputer(request)
       if (request.op === 'action') return { mediaType: 'image/png', data: 'ZmFrZQ==', width: 1, height: 1 }
     },
@@ -64,6 +65,23 @@ test('desktop navigation cancels pending approval and refuses the old turn', asy
   test.turn('turn/start')
   await test.observe()
   assert.deepEqual(test.calls.map(call => call.op), ['select', 'select', 'action'])
+})
+
+test('a private turn stays isolated after revoking or switching its desktop', async () => {
+  const test = fixture()
+  await test.select('private')
+  test.turn('turn/start')
+  assert.equal(test.rt.usesPrivateDesktop('private'), true)
+  await test.rt.computerChannel('stop', { subject: 'bot' })
+  assert.equal(test.rt.usesPrivateDesktop('private'), true)
+  await test.select('local')
+  assert.equal(test.rt.usesPrivateDesktop('private'), true)
+  await assert.rejects(test.observe(), /control ended/u)
+  assert.equal(test.calls.some(call => call.op === 'action'), false)
+  test.turn('turn/end')
+  test.turn('turn/start')
+  assert.equal(test.rt.usesPrivateDesktop('private'), false)
+  await test.observe()
 })
 
 test('a fresh part keeps the selected desktop and needs its own turn approval', async () => {
@@ -159,7 +177,7 @@ test('approved group turns wait for the same desktop and resume in FIFO order', 
     const result = await service.request(request)
     if (result?.waiting) queued.get(request.owner.session)?.resolve(result.position)
     return result
-  })
+  }, { delegateSelect: true })
   const room = { id: 'room', members: ['one', 'two', 'three', 'four'], sessions: { one: 'a', two: 'b', three: 'c', four: 'd' } }
   test.rt.roomOf = id => id === room.id ? room : undefined
   test.rt.botOf = id => room.members.includes(id) ? { id } : undefined

@@ -74,6 +74,7 @@ export function installComputer(rt, relay) {
   const { ctx } = rt
   const grants = new Map()
   const turns = new Map()
+  const privateTurns = new Set()
   const choosing = new Map()
   const stopping = new Map()
   const call = request => relay.call(request)
@@ -94,6 +95,8 @@ export function installComputer(rt, relay) {
     const room = rt.roomOf(group.roomId)
     return room?.members?.includes(botId) && room.sessions?.[botId] === session ? 'room-' + room.id : undefined
   }
+
+  rt.usesPrivateDesktop = session => privateTurns.has(session) || grants.get(conversationOf(session))?.target === 'private-desktop'
 
   function contextOf(id) {
     const bot = rt.botOf(id)
@@ -151,11 +154,18 @@ export function installComputer(rt, relay) {
   ctx.on('session/event', (session, event) => {
     if (event.type !== 'turn/start' && event.type !== 'turn/end') return
     finish(session.id)
+    privateTurns.delete(session.id)
     const conversation = conversationOf(session.id)
-    if (event.type === 'turn/start' && conversation) turns.set(session.id, { id: randomUUID(), conversation, abort: new AbortController() })
+    if (event.type === 'turn/start' && conversation) {
+      turns.set(session.id, { id: randomUUID(), conversation, abort: new AbortController() })
+      if (grants.get(conversation)?.target === 'private-desktop') privateTurns.add(session.id)
+    }
   })
   ctx.on('agent/status', ({ agent, status }) => {
-    if (status === 'idle' && agent?.session?.id) finish(agent.session.id)
+    if (status === 'idle' && agent?.session?.id) {
+      finish(agent.session.id)
+      privateTurns.delete(agent.session.id)
+    }
   })
   ctx.effect(() => () => {
     for (const session of turns.keys()) finish(session)
@@ -188,7 +198,14 @@ export function installComputer(rt, relay) {
         if (choosing.get(conversation) !== selection) throw ended()
         if (!grantMatches(binding)) { await stop(conversation); throw ended() }
         grants.get(conversation)?.abort.abort()
-        grants.set(conversation, { ...binding, token, abort: new AbortController() })
+        const target = view?.target
+        if (target !== 'private-desktop' && (room || target !== 'local-desktop')) { await stop(conversation); throw ended() }
+        grants.set(conversation, { ...binding, token, target, abort: new AbortController() })
+        if (target === 'private-desktop') {
+          for (const [session, turn] of turns) {
+            if (turn.conversation === conversation) privateTurns.add(session)
+          }
+        }
         return view
       } finally { if (choosing.get(conversation) === selection) choosing.delete(conversation) }
     }
@@ -222,6 +239,7 @@ export function installComputer(rt, relay) {
           || !grantMatches(grant) || exec.signal.aborted || grant.abort.signal.aborted || rt.readOnly() !== undefined) throw ended()
       }
       current()
+      if (privateTurns.has(session) && grant.target !== 'private-desktop') throw ended()
       if (turn.claim && turn.claim.token !== grant.token) throw ended()
       if (kind !== 'observe' && !turn.observed) throw new Error('Observe the selected computer before sending input.')
       const route = kind === 'observe' ? await assertVision(exec) : undefined

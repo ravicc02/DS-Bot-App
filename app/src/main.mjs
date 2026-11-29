@@ -309,7 +309,7 @@ async function start() {
         await computer.changePrivatePolicy(() => saveComputerSettings({ privateMode, maxInstances }))
         return { ...computerSettings, runtime: runtime.name }
       }
-      if (op === 'readiness') return backends['private-desktop'].readiness()
+      if (op === 'readiness') return backends['private-desktop'].readiness({ reuseRunning: value === 'conversation' })
       if (op === 'inventory') {
         if (!Array.isArray(value) || !value.every(isBotId)) throw new Error('Invalid desktop inventory request.')
         const bots = new Map(value.map(id => [privateDesktopScope(id), id]))
@@ -399,7 +399,7 @@ async function start() {
       }
       throw new Error('Unknown computer operation.')
     })
-    ipcMain.handle('ds-bot:computer-workspace', (event, op, id, value) => {
+    ipcMain.handle('ds-bot:computer-workspace', (event, op, id, value, lease) => {
       if (op === 'close') {
         assertWindow(event)
         return computer.closeWorkspace(id)
@@ -407,7 +407,7 @@ async function start() {
       assertComputerWindow(event)
       if (op === 'open' && Array.isArray(value) && value.every(entry => isBotId(entry?.operator))) return computer.openWorkspace(value, id)
       if (op === 'frame') return computer.workspaceFrame(id, value)
-      if (op === 'take' || op === 'hand-back') return computer.workspaceControl(id, value, op)
+      if (op === 'take' || op === 'hand-back') return computer.workspaceControl(id, value, op, lease)
       throw new Error('Unknown computer operation.')
     })
     ipcMain.on('ds-bot:computer-live', (event, message) => {
@@ -416,7 +416,7 @@ async function start() {
       if (!port) return
       void (async () => {
         assertComputerWindow(event)
-        await computer.live(message?.conversation, message?.display, port)
+        await computer.live(message?.conversation, message?.display, message?.lease, port)
       })().catch(error => {
         console.warn('Could not open private desktop stream:', error.code ?? error.name, error.diagnostic ?? '')
       }).finally(() => port.close())

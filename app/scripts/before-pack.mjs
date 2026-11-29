@@ -43,7 +43,7 @@ export function officeRuntimeRequest(context) {
 }
 
 export function checkPluginCopy(appDir) {
-  const files = ['client.js', 'index.js', 'src/host/parts.js', 'src/host/computer/index.js', 'src/host/computer/images.js']
+  const files = ['client.js', 'index.js', 'src/host/parts.js', 'src/host/tools.js', 'src/host/computer/index.js', 'src/host/computer/images.js']
   for (const file of files) {
     const source = readFileSync(join(appDir, '..', 'ds-bot', file))
     const installed = readFileSync(join(appDir, 'node_modules', 'ds-bot', file))

@@ -210,8 +210,9 @@ export function cuaRuntime(bundle, home, {
     const inspect = args[1] === 'inspect' && ['container', 'volume', 'image'].includes(args[0])
     const ready = args.length === 5 && args[0] === 'exec' && /^[a-f0-9]{64}$/u.test(args[1])
       && args[2] === '/bin/sh' && args[3] === '-c' && args[4] === desktopReady
-    const retry = Boolean(signal && (inspect || ready))
-    const stage = ready ? 'desktop-ready' : `engine-${args[0]}${inspect ? '-inspect' : ''}`
+    const listVolumes = args[0] === 'volume' && args[1] === 'ls'
+    const retry = Boolean(signal && (inspect || ready || listVolumes))
+    const stage = ready ? 'desktop-ready' : `engine-${args[0]}${inspect ? '-inspect' : listVolumes ? '-list' : ''}`
     const callOptions = { ...options, ...(retry ? { timeout: ready ? 8_000 : 12_000 } : {}), ...overrides }
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted()
@@ -425,17 +426,17 @@ ${checkSwap}`]), error => error.code === 42 ? cgroupUnavailable() : undefined)
         await image.close()
       }
     },
-    async stageSeccomp(input, signal) {
-      const temporary = `${seccompPath}.${randomUUID()}`
-      try {
-        await withInput([...prefix, '/bin/sh', '-c', 'set -eu; umask 077; cat > "$1"; mv -f "$1" "$2"', 'sh', temporary, seccompPath], input, { signal })
-      } catch (error) {
-        signal?.throwIfAborted()
-        if (error.killed || isWslFailure(error)) throw unavailable(error, 'stage-seccomp')
-        throw error
-      } finally {
-        if (!signal?.aborted) await guest(['/bin/rm', '-f', temporary], { signal }).catch(() => {})
-      }
+    async stageSeccomp(profile, signal) {
+      // wsl.exe can leave a piped stdin transfer waiting for EOF. This profile is small and bundled.
+      const encoded = Buffer.from(profile).toString('base64')
+      await retryProbe('stage-seccomp', () => {
+        const temporary = `${seccompPath}.${randomUUID()}`
+        return guest(['/bin/sh', '-c', `set -eu
+umask 077
+trap 'rm -f -- "$1"' EXIT
+printf '%s' "$3" | /usr/bin/base64 -d > "$1"
+mv -f -- "$1" "$2"`, 'sh', temporary, seccompPath, encoded], { signal })
+      }, error => error.killed || isWslFailure(error) ? undefined : error, signal)
     },
   }
 }

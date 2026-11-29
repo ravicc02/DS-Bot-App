@@ -226,7 +226,6 @@ var ZH = {
   "Select": "选择",
   "Open this conversation to use the computer.": "打开此对话后即可使用电脑。",
   "Desktop screenshot": "桌面截图",
-  "Refresh preview": "刷新预览",
   "Open desktop viewer": "打开桌面查看器",
   "Stop computer control": "停止电脑操控",
   "Working…": "正在处理…",
@@ -23877,7 +23876,7 @@ function loadRfb() {
 
 // src/client/computer-live.js
 var import_react52 = require("react");
-function desktopChannel(bridge, conversation, display) {
+function desktopChannel(bridge, conversation, display, lease) {
   let transport;
   const channel = {
     readyState: "connecting",
@@ -23900,7 +23899,7 @@ function desktopChannel(bridge, conversation, display) {
       queueMicrotask(() => channel.onclose?.({ code: 1e3, reason: "" }));
     }
   };
-  transport = bridge.live(conversation, display, (bytes) => {
+  transport = bridge.live(conversation, display, lease, (bytes) => {
     if (channel.readyState === "closed") return;
     if (channel.readyState === "connecting") {
       channel.readyState = "open";
@@ -23953,7 +23952,7 @@ function typeOnDesktop(client, text) {
     client.sendKey(code === 10 ? 65293 : code === 9 ? 65289 : code <= 255 ? code : 16777216 | code, null);
   }
 }
-function LiveDesktop({ bridge, conversation, display, onDisconnect, renderToolbar }) {
+function LiveDesktop({ bridge, conversation, display, lease, onDisconnect, renderToolbar }) {
   const screen = (0, import_react52.useRef)(null);
   const inputClient = (0, import_react52.useRef)(null);
   const disconnected = (0, import_react52.useRef)(onDisconnect);
@@ -23993,12 +23992,12 @@ function LiveDesktop({ bridge, conversation, display, onDisconnect, renderToolba
       clearTimeout(deadline);
       if (event?.type !== "disconnect") client?.disconnect();
       channel?.close();
-      disconnected.current();
+      disconnected.current(lease);
     };
     const deadline = setTimeout(lost, 3e4);
     void loadRfb().then((RFB) => {
       if (signal.aborted) return;
-      channel = desktopChannel(bridge, conversation, display);
+      channel = desktopChannel(bridge, conversation, display, lease);
       client = new RFB(element, channel);
       client.scaleViewport = true;
       client.background = "var(--bt-main)";
@@ -24030,7 +24029,7 @@ function LiveDesktop({ bridge, conversation, display, onDisconnect, renderToolba
       client?.disconnect();
       channel?.close();
     };
-  }, [bridge, conversation, display]);
+  }, [bridge, conversation, display, lease]);
   const sendText = connected ? (text2) => {
     const client = inputClient.current;
     if (!client) return false;
@@ -24273,7 +24272,7 @@ function DesktopWorkspace({ bridge, bots, primary, onClose }) {
   async function release() {
     if (!held) return;
     setHeld(null);
-    await bridge.workspace("hand-back", panes.id, held.index);
+    await bridge.workspace("hand-back", panes.id, held.index, held.userLease);
   }
   function take(index) {
     void run2(async () => {
@@ -24350,7 +24349,7 @@ function DesktopWorkspace({ bridge, bots, primary, onClose }) {
             t(controlling ? "Hand back" : "Take control")
           )
         ),
-        (0, import_react53.createElement)("div", { className: "bt-computer-viewport", "data-takeover": controlling || void 0 }, controlling ? (0, import_react53.createElement)(LiveDesktop, { bridge, conversation: held.conversation, display: held.display, onDisconnect: () => {
+        (0, import_react53.createElement)("div", { className: "bt-computer-viewport", "data-takeover": controlling || void 0 }, controlling ? (0, import_react53.createElement)(LiveDesktop, { key: held.userLease, bridge, conversation: held.conversation, display: held.display, lease: held.userLease, onDisconnect: () => {
           if (!busy.current) void run2(async () => {
             await release();
             setError(t("Desktop disconnected. Take control to reconnect."));
@@ -24382,8 +24381,7 @@ var STATE = {
   stopping: "Releasing control",
   unavailable: "Unavailable"
 };
-var OBSERVABLE = ["idle", "user"];
-var PREVIEW_INTERVAL = 3e3;
+var PREVIEW_INTERVAL = 1e3;
 var PREVIEW_RETRY_INTERVAL = 5e3;
 function DesktopTextEntry({ sendText }) {
   const [text, setText] = (0, import_react54.useState)("");
@@ -24419,6 +24417,8 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
   const [workspace, setWorkspace] = (0, import_react54.useState)(false);
   const [fullscreen, setFullscreen] = (0, import_react54.useState)(false);
   const display = (0, import_react54.useRef)();
+  const userLease = (0, import_react54.useRef)();
+  const observed = (0, import_react54.useRef)();
   const lifetime = (0, import_react54.useRef)();
   const viewport = (0, import_react54.useRef)(null);
   (0, import_react54.useLayoutEffect)(() => {
@@ -24427,40 +24427,57 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
     return () => document.removeEventListener("fullscreenchange", changed);
   }, []);
   function showWorkspace(open) {
-    if (lifetime.current) lifetime.current.workspace = open;
+    if (lifetime.current) {
+      lifetime.current.workspace = open;
+      lifetime.current.invalidateCapture();
+    }
     setWorkspace(open);
   }
   function show2(value) {
     if (display.current !== value.display) setPreviewError("");
     display.current = value.display;
+    userLease.current = value.userLease;
+    observed.current = value;
     setState((previous) => ({ ...value, lastFrame: value.preview ?? value.lastPreview ?? (previous.display === value.display && value.display ? previous.lastFrame : void 0) }));
-  }
-  async function refreshPreview(value, current, force = false) {
-    const idle = value.status === "idle" && !value.waiting;
-    const localTakeover = value.target === "local-desktop" && value.status === "user";
-    if (!value.display || !idle && !localTakeover) return;
-    const scope = lifetime.current;
-    const schedule = scope.preview;
-    if (!force && schedule?.display === value.display && performance.now() < schedule.after) return;
-    let delay = PREVIEW_INTERVAL;
-    const sameDisplay = () => current() && display.current === value.display;
-    try {
-      const frame = await bridge.view(conversation, "observe", void 0, value.display);
-      if (!frame || !sameDisplay()) return;
-      show2(frame);
-      if (frame.preview) setPreviewError("");
-    } catch (failure) {
-      delay = PREVIEW_RETRY_INTERVAL;
-      if (sameDisplay()) setPreviewError(computerError(failure));
-    } finally {
-      if (sameDisplay()) scope.preview = { display: value.display, after: performance.now() + delay };
-    }
   }
   (0, import_react54.useLayoutEffect)(() => {
     if (!bridge) return void 0;
     const scope = { active: true, work: null, next: null };
     lifetime.current = scope;
     display.current = void 0;
+    userLease.current = void 0;
+    observed.current = void 0;
+    let capture;
+    let schedule;
+    let revision = 0;
+    scope.invalidateCapture = () => {
+      revision++;
+      schedule = void 0;
+    };
+    const preview = async () => {
+      const value = observed.current;
+      if (!scope.active || !scope.shown || scope.workspace || scope.work || capture || !value?.display) return;
+      const userLocal = value.status === "user" && value.target === "local-desktop";
+      const privateBot = value.target === "private-desktop" && value.status === "bot";
+      if (!userLocal && !privateBot && (value.status !== "idle" || value.waiting)) return;
+      if (schedule?.display === value.display && performance.now() < schedule.after) return;
+      const started = revision;
+      const sameDisplay = () => scope.active && scope.shown && revision === started && display.current === value.display;
+      let delay = PREVIEW_INTERVAL;
+      capture = true;
+      try {
+        const frame = await bridge.view(conversation, "observe", void 0, value.display);
+        if (!sameDisplay() || !frame?.preview) return;
+        setState((previous) => previous.display === value.display && ["idle", "bot", "user"].includes(previous.status) ? { ...previous, preview: frame.preview, lastFrame: frame.preview } : previous);
+        setPreviewError("");
+      } catch (failure) {
+        delay = PREVIEW_RETRY_INTERVAL;
+        if (sameDisplay()) setPreviewError(computerError(failure));
+      } finally {
+        capture = false;
+        if (sameDisplay()) schedule = { display: value.display, after: performance.now() + delay };
+      }
+    };
     const refresh = () => {
       if (scope.work || !scope.shown) return;
       void run2("poll", async (current) => {
@@ -24468,7 +24485,6 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
         if (!current()) return;
         show2(value);
         setError((previous) => previous === t("Restore the app window to use computer control.") ? "" : previous);
-        if (!scope.workspace) await refreshPreview(value, current);
       });
     };
     const visibility = (shown) => {
@@ -24480,11 +24496,13 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
       }
       scope.work = null;
       scope.next = null;
-      scope.preview = void 0;
+      scope.invalidateCapture();
       setPending("");
       setPlace(null);
       setError("");
       display.current = void 0;
+      userLease.current = void 0;
+      observed.current = void 0;
       setPreviewError("");
       setState((previous) => ({ privateMode: previous.privateMode }));
     };
@@ -24502,12 +24520,14 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
       documentVisibility();
     }
     const timer = setInterval(refresh, 1500);
+    const frames = setInterval(preview, 400);
     return () => {
       scope.active = false;
       clearInterval(timer);
+      clearInterval(frames);
       unsubscribe?.();
       document.removeEventListener("visibilitychange", documentVisibility);
-      if (display.current) void bridge.view(conversation, "hand-back", void 0, display.current).catch(() => {
+      if (display.current) void bridge.view(conversation, "hand-back", userLease.current, display.current).catch(() => {
       });
     };
   }, [bridge, conversation]);
@@ -24528,8 +24548,11 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
     const work = { name: name2 };
     scope.work = work;
     const current = () => scope.active && scope.work === work;
-    if (name2 !== "poll") setPending(name2);
-    if (name2 !== "poll") setError("");
+    if (name2 !== "poll") {
+      scope.invalidateCapture();
+      setPending(name2);
+      setError("");
+    }
     try {
       await operation(current);
     } catch (failure) {
@@ -24552,7 +24575,7 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
   const desktopPlace = PLACES.find((item) => item.target && item.target === state.target);
   const activePlace = desktopPlace ? place === "auto" && desktopPlace.id === "private" ? "auto" : desktopPlace.id : place === "off" ? "off" : "auto";
   const targetLabel = desktopPlace && t(group ? "Shared group desktop" : desktopPlace.label);
-  const live = state.target === "private-desktop" && state.status === "user" && typeof bridge.live === "function";
+  const live = state.target === "private-desktop" && state.status === "user" && state.userLease && typeof bridge.live === "function";
   const busy = Boolean(pending2);
   const status = pending2 === "start" && !state.lastFrame ? "Loading desktop…" : state.target ? STATE[state.status] ?? "Unavailable" : group ? "Shared desktop access is off." : "Choose a work location to show its screen.";
   async function choose(target2, workPlace, current) {
@@ -24563,12 +24586,11 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
     if (!current()) return;
     setPlace(workPlace);
     show2(value);
-    await refreshPreview(value, current, true);
   }
   function selectPrivate(next, resume = false) {
     const scope = lifetime.current;
     void run2("start", async (current) => {
-      const readiness = await bridge.settings("readiness");
+      const readiness = await bridge.settings("readiness", "conversation");
       if (!current()) return;
       if (readiness !== "prepared") {
         if (resume) throw new Error("Prepare the private desktop first.");
@@ -24593,21 +24615,16 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
       void run2("start", (current) => choose("local-desktop", "local", current));
     } else selectPrivate(next);
   }
-  function desktop(op, after) {
+  function desktop(op, after, lease = userLease.current) {
     const binding = display.current;
     if (!binding) return;
     const expected2 = (current) => current() && display.current === binding;
     void run2(op, async (current) => {
-      const value = await bridge.view(conversation, op, void 0, binding);
+      const value = await bridge.view(conversation, op, lease, binding);
       if (!expected2(current)) return;
       if (!value) return;
       show2(value);
       after?.();
-      if (op === "observe" && value.preview) {
-        lifetime.current.preview = { display: binding, after: performance.now() + PREVIEW_INTERVAL };
-        setPreviewError("");
-      }
-      if (op === "hand-back") await refreshPreview(value, current, true);
     });
   }
   const button = (label, onClick, disabled = busy, className = "") => (0, import_react54.createElement)("button", {
@@ -24655,12 +24672,15 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
         { ref: viewport, className: "bt-computer-viewport", "data-takeover": state.status === "user" || void 0 },
         fullscreen && !live ? fullscreenToolbar() : null,
         live ? (0, import_react54.createElement)(LiveDesktop, {
-          key: state.display,
+          key: state.userLease,
           bridge,
           conversation,
           display: state.display,
+          lease: state.userLease,
           renderToolbar: fullscreen ? fullscreenToolbar : void 0,
-          onDisconnect: () => desktop("hand-back", () => setError(t("Desktop disconnected. Take control to reconnect.")))
+          onDisconnect: (lease) => {
+            if (lease === userLease.current) desktop("hand-back", () => setError(t("Desktop disconnected. Take control to reconnect.")), lease);
+          }
         }) : state.lastFrame ? (() => {
           const preview = (0, import_react54.createElement)("img", {
             className: "bt-computer-preview",
@@ -24686,7 +24706,6 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
         { className: "bt-computer-actions bt-computer-screen-actions" },
         controlButton(),
         button("Full screen", toggleFullscreen, !state.lastFrame && !live),
-        live ? null : button("Refresh preview", () => desktop("observe"), busy || !OBSERVABLE.includes(state.status)),
         !group && bridge?.workspace && state.privateMode === "per-bot" && state.target === "private-desktop" ? button("Open two desktops", () => showWorkspace(true), busy || live) : null
       ) : null,
       state.target === "local-desktop" && state.status === "user" ? (0, import_react54.createElement)("p", { className: "bt-set-hint", role: "status" }, t("Use your mouse and keyboard on this computer.")) : null

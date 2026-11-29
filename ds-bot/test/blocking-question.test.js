@@ -290,3 +290,26 @@ test('Bot Sessions filter the hidden tools and their guidance out of the prompt 
   await stop()
   for (const record of scopedListeners) assert.equal(record.disposed, true)
 })
+
+
+test('private desktop turns hide and reject host tools without changing other sessions', async t => {
+  const { rt, agentFor, guard, scopedListeners, stop } = await setup()
+  t.after(stop)
+  rt.usesPrivateDesktop = id => id === 'chief'
+  await agentFor('chief')
+  await agentFor('writer')
+  const assemble = () => ({
+    sections: ['bot-identity', 'tool:bash', 'tool:read', 'tool:computer_observe'].map(name => ({ name })),
+    tools: ['bash', 'read', 'computer_observe', 'computer_type', 'ask_user'].map(name => ({ name })),
+  })
+  const [chief, writer] = scopedListeners
+  const privatePrompt = await chief.listener({}, {}, assemble)
+  assert.deepEqual(privatePrompt.tools.map(tool => tool.name), ['computer_observe', 'computer_type', 'ask_user'])
+  assert.deepEqual(privatePrompt.sections.map(section => section.name), ['bot-identity', 'tool:computer_observe', 'ds-bot:private-desktop'])
+  assert.deepEqual(await writer.listener({}, {}, assemble), assemble())
+  for (const name of ['bash', 'read', 'message_bot']) {
+    assert.match(guard(name, 'chief'), /private desktop/u)
+    assert.equal(guard(name, 'writer'), undefined)
+  }
+  assert.equal(guard('computer_observe', 'chief'), undefined)
+})

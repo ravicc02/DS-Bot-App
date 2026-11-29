@@ -33,6 +33,7 @@ export function createComputerService(backends, confirm, { privateMode = () => '
   }
 
   function invalidatePreview(grant, keepFrame = false) {
+    grant.passiveCapture?.abort()
     if (!keepFrame) grant.preview = undefined
     grant.previewRevision = Symbol()
   }
@@ -83,6 +84,8 @@ export function createComputerService(backends, confirm, { privateMode = () => '
       if (revoking.get(conversation) === draining) revoking.delete(conversation)
     })
   }
+
+  const userLease = grant => grant?.lease?.type === 'user' ? grant.lease.id : undefined
 
   function view(conversation) {
     const grant = grants.has(conversation) ? current(conversation) : undefined
@@ -138,6 +141,9 @@ export function createComputerService(backends, confirm, { privateMode = () => '
     if (grant.target === 'private-desktop' && privateMaintenance?.(grant.slot.scope)) throw new Error('The private desktop is unavailable while it is being prepared.')
     const id = control.acquire(grant.slot, owner, type, grant.instance)
     const lease = { id, owner, type }
+    for (const watching of grants.values()) {
+      if (watching !== grant && watching.slot === grant.slot) watching.passiveCapture?.abort()
+    }
     // Keep the existing frame while the Bot's first capture is pending.
     if (type === 'bot') invalidatePreview(grant, true)
     if (type === 'user') invalidatePreview(grant)
@@ -176,7 +182,26 @@ export function createComputerService(backends, confirm, { privateMode = () => '
   }
 
   async function capture(grant, conversation) {
-    if (grant.lease?.type === 'bot') return
+    const ownBot = grant.lease?.type === 'bot'
+    const canWatch = !privateMaintenance?.(grant.slot.scope) && !grant.transition
+      && (ownBot || (!grant.lease && control.available(grant.slot) && !control.waitCount(grant.slot)))
+    if (grant.target === 'private-desktop' && canWatch) {
+      const abort = new AbortController()
+      const capture = backends[grant.target].watchRunningFrame?.(grant.slot.scope, grant.instance, abort.signal)
+      if (capture) {
+        grant.passiveCapture = abort
+        try {
+          const frame = await capture
+          if (!abort.signal.aborted && grants.get(conversation) === grant) setPreview(grant, frame)
+        } catch (error) {
+          if (!abort.signal.aborted) throw error
+        } finally {
+          if (grant.passiveCapture === abort) grant.passiveCapture = undefined
+        }
+        return
+      }
+    }
+    if (ownBot) return
     if (grant.lease?.type === 'user') {
       const lease = grant.lease
       try {
@@ -267,19 +292,20 @@ export function createComputerService(backends, confirm, { privateMode = () => '
       const pane = workspacePane(id, index)
       if (pane.capture) return pane.capture
       const signal = workspace.signal.signal
-      pane.capture = Promise.resolve().then(() => backends['private-desktop'].watchFrame(pane.operator, pane.instance, signal)).then(frame => {
+      pane.capture = Promise.resolve().then(() => backends['private-desktop'].watchRunningFrame?.(pane.operator, pane.instance, signal)
+        ?? backends['private-desktop'].watchFrame(pane.operator, pane.instance, signal)).then(frame => {
         signal.throwIfAborted()
         workspacePane(id, index)
         return frame
       }).finally(() => { pane.capture = undefined })
       return pane.capture
     },
-    async workspaceControl(id, index, op) {
+    async workspaceControl(id, index, op, leaseId) {
       if (!['take', 'hand-back'].includes(op)) throw changed()
       const { grant, conversation } = workspacePane(id, index)
-      await this.local(conversation, op, undefined, grant.token)
+      if (op === 'take' || (leaseId && userLease(grant) === leaseId)) await this.local(conversation, op, undefined, grant.token)
       workspacePane(id, index)
-      return { conversation, display: grant.display }
+      return { conversation, display: grant.display, userLease: userLease(grant) }
     },
     closeWorkspace(id) {
       if (workspace?.id === id) return closeWorkspace()
@@ -362,7 +388,7 @@ export function createComputerService(backends, confirm, { privateMode = () => '
         if (closed || !key(conversation)) throw changed()
         const state = view(conversation)
         const grant = grants.get(conversation)
-        return { ...state, ...inlinePreview(grant, state), display: grant?.display }
+        return { ...state, ...inlinePreview(grant, state), display: grant?.display, userLease: userLease(grant) }
       }
       if (!['observe', 'take', 'hand-back', 'input'].includes(op)) throw changed()
       const grant = grants.get(conversation)
@@ -371,25 +397,33 @@ export function createComputerService(backends, confirm, { privateMode = () => '
         if (passive) return null
         throw changed()
       }
+      current(conversation)
+      const currentView = () => {
+        const state = view(conversation)
+        return { ...state, ...inlinePreview(grant, state), display, userLease: userLease(grant) }
+      }
       try {
-        // Closing a tab cancels its capture. Only completed frames can outlive the tab.
+        if (op === 'hand-back' && ((input !== undefined && input !== userLease(grant))
+          || (input === undefined && userLease(grant) && !grant.transition))) return currentView()
+        if (op === 'input' && (!input?.lease || input.lease !== userLease(grant))) throw changed()
+        // A tab can stop watching without releasing its Bot's current lease.
+        if (op === 'hand-back') grant.passiveCapture?.abort()
         if (op === 'hand-back' && !grant.transition && (!grant.lease || grant.lease.type === 'viewer')) {
-          if (grant.lease || grant.draining) await release(grant, true)
+          if (grant.lease || grant.draining || grant.passiveCapture) await release(grant, true)
           if (grants.get(conversation) !== grant) return null
-          const state = view(conversation)
-          return { ...state, ...inlinePreview(grant, state), display }
+          return currentView()
         }
-        const { preview: _preview, ...state } = await this.local(conversation, op, input, grant.token)
-        return { ...state, ...inlinePreview(grant, state), display }
+        await this.local(conversation, op, op === 'input' ? input.action : undefined, grant.token)
+        return currentView()
       } catch (error) {
         if (passive && grants.get(conversation) !== grant) return null
         throw error
       }
     },
-    async live(conversation, display, port) {
+    async live(conversation, display, leaseId, port) {
       const grant = current(conversation)
       const lease = grant.lease
-      if (grant.display !== display || grant.target !== 'private-desktop' || lease?.type !== 'user' || lease.live) throw changed()
+      if (grant.display !== display || grant.target !== 'private-desktop' || lease?.type !== 'user' || lease.id !== leaseId || lease.live) throw changed()
       lease.live = true
       const end = () => { if (grant.lease === lease) void release(grant).catch(() => {}) }
       port.once('close', end)
@@ -463,6 +497,7 @@ export function createComputerService(backends, confirm, { privateMode = () => '
       selecting = undefined
       choice = undefined
       try { await closeWorkspace() } finally {
+        for (const grant of grants.values()) grant.passiveCapture?.abort()
         grants.clear()
         await control.close()
       }

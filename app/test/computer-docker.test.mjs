@@ -217,6 +217,45 @@ test('deleting a desktop requires its current container ID and keeps its volumes
   assert.deepEqual(changes, [['container', 'stop', '--time', '3', id], ['container', 'rm', id]])
 })
 
+test('conversation readiness reuses a running desktop while settings still checks the image', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsbot-cua-readiness-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const imageFile = join(root, 'image.json')
+  await writeFile(imageFile, JSON.stringify({ id: image, version: '6', daemon: 'test-daemon' }))
+  await writeFile(join(root, 'seccomp.json'), JSON.stringify(seccomp))
+  const container = { ...config(), State: { Running: true } }
+  const volumes = container.Mounts.map(({ Name }) => ({ Name, Driver: 'local', Scope: 'local', Labels: container.Config.Labels }))
+  let imageChecks = 0
+  const backend = dockerBackend(instance, {
+    imageDir: join(root, 'image'), imageFile, runtime: {
+      name: 'docker', installed: async () => true, verify: async () => 'test-daemon',
+      async command(args) {
+        const [kind, op] = args
+        if (kind === 'image' && op === 'inspect') {
+          imageChecks++
+          return { stdout: JSON.stringify([{ Id: image, Os: 'linux', Architecture: 'amd64', Config: { Labels: { 'io.github.qingj01.dsbot.cua-image': '6' } } }]) }
+        }
+        if (kind === 'container' && op === 'ls') return { stdout: name + '|' + id }
+        if (kind === 'container' && op === 'inspect') return { stdout: JSON.stringify([container]) }
+        if (kind === 'volume' && op === 'inspect') return { stdout: JSON.stringify(volumes) }
+        if (kind === 'exec' && args[2] === '/bin/sh') return { stdout: '' }
+        assert.fail('Unexpected command: ' + args.join(' '))
+      },
+      connect: async () => ({ binary: 'docker', prefix: [] }),
+    },
+  })
+  assert.equal(await backend.readiness({ reuseRunning: true }), 'prepared')
+  assert.equal(imageChecks, 1)
+  const desktop = await backend.open(undefined, new AbortController().signal)
+  try {
+    assert.equal(imageChecks, 2)
+    assert.equal(await backend.readiness({ reuseRunning: true }), 'prepared')
+    assert.equal(imageChecks, 2)
+    assert.equal(await backend.readiness(), 'prepared')
+    assert.equal(imageChecks, 3)
+  } finally { await desktop.close() }
+})
+
 const podmanInfo = (overrides = {}) => ({
   Name: 'ds-bot-cua', Created: '2026-11-26T01:40:38+08:00', State: 'running', Rootful: false,
   ConfigDir: { Path: String.raw`C:\podman\machine\wsl` },

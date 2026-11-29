@@ -15,7 +15,7 @@ const fsError = code => Object.assign(new Error(code), { code })
 
 function fixture({
   registered = false, attempted = false, basePath = disk, version = '0x2', marker,
-  firstImportFails = false, registerOnFailure = false, invalidGuest = false, freeGiB = 8, corruptArchive = false, engineLaunchFailures, runCommand,
+  firstImportFails = false, registerOnFailure = false, invalidGuest = false, freeGiB = 8, corruptArchive = false, engineLaunchFailures, runCommand, runGuest,
 } = {}) {
   let exists = registered
   let validGuest = registered && !invalidGuest
@@ -71,6 +71,7 @@ function fixture({
       calls.push([win32.basename(file), args[0]])
       const docker = args.indexOf('/usr/bin/docker')
       if (runCommand && docker >= 0) return runCommand(args.slice(docker + 3), { timeout, signal })
+      if (runGuest && args.includes('--exec')) return runGuest(args.slice(args.indexOf('--exec') + 1), { signal })
       let stdout = ''
       if (args[0] === '--import') {
         assert.deepEqual(args, ['--import', runtime.distro, disk, archivePath, '--version', '2'])
@@ -110,6 +111,27 @@ function fixture({
   if (marker !== undefined) files.set(provisioned, marker)
   return { runtime, calls, files, imports: () => imports, openArchives: () => openArchives, launches: () => launches }
 }
+
+test('Seccomp staging retries transient WSL failures using an atomic write without piped stdin', async () => {
+  const signal = new AbortController().signal
+  const profile = '{"defaultAction":"SCMP_ACT_ERRNO"}'
+  const temporary = []
+  const { runtime } = fixture({ runGuest: async (args, options) => {
+    assert.equal(options.signal, signal)
+    assert.deepEqual(args.slice(0, 2), ['/bin/sh', '-c'])
+    assert.match(args[2], /base64 -d/u)
+    assert.match(args[2], /mv -f/u)
+    const [, , , , partial, destination, encoded] = args
+    assert.equal(destination, '/run/cua/ds-bot-seccomp.json')
+    assert.ok(partial.startsWith(`${destination}.`))
+    assert.equal(Buffer.from(encoded, 'base64').toString(), profile)
+    temporary.push(partial)
+    if (temporary.length === 1) throw Object.assign(new Error('timeout'), { killed: true })
+    return { stdout: '' }
+  } })
+  await runtime.stageSeccomp(profile, signal)
+  assert.equal(new Set(temporary).size, 2)
+})
 
 test('Desktop runtime commands get null stdin and preserve binary output', async () => {
   const options = { timeout: 5000, maxBuffer: 256, encoding: 'buffer' }

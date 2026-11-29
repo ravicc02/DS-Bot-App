@@ -93,7 +93,7 @@ export function DesktopWorkspace({ bridge, bots, primary, onClose }) {
   async function release() {
     if (!held) return
     setHeld(null)
-    await bridge.workspace('hand-back', panes.id, held.index)
+    await bridge.workspace('hand-back', panes.id, held.index, held.userLease)
   }
 
   function take(index) {
@@ -142,7 +142,7 @@ export function DesktopWorkspace({ bridge, bots, primary, onClose }) {
       h('button', { type: 'button', className: 'bt-browser-retry', disabled: pending, onClick: controlling ? () => void run(release) : () => take(index) },
         t(controlling ? 'Hand back' : 'Take control'))),
       h('div', { className: 'bt-computer-viewport', 'data-takeover': controlling || undefined }, controlling
-        ? h(LiveDesktop, { bridge, conversation: held.conversation, display: held.display, onDisconnect: () => {
+        ? h(LiveDesktop, { key: held.userLease, bridge, conversation: held.conversation, display: held.display, lease: held.userLease, onDisconnect: () => {
           if (!busy.current) void run(async () => { await release(); setError(t('Desktop disconnected. Take control to reconnect.')) })
         } }) : h(Watching, { bridge, id: panes.id, index })))
   })) : !error ? h('div', { className: 'bt-computer-workspace-message', role: 'status' },

@@ -30,13 +30,13 @@ if (host !== undefined && location.origin === host) {
         ipcRenderer.on('ds-bot:computer-window-shown', receive)
         return () => ipcRenderer.off('ds-bot:computer-window-shown', receive)
       },
-      workspace: (op, id, value) => ipcRenderer.invoke('ds-bot:computer-workspace', op, id, value),
+      workspace: (op, id, value, lease) => ipcRenderer.invoke('ds-bot:computer-workspace', op, id, value, lease),
       view: (conversation, op, input, display) => ipcRenderer.invoke('ds-bot:computer-view', conversation, op, input, display),
-      live(conversation, display, receive, disconnected) {
+      live(conversation, display, lease, receive, disconnected) {
         const { port1, port2 } = new MessageChannel()
         port1.onmessage = ({ data }) => { receive(data); port1.postMessage('read') }
         port1.addEventListener('close', disconnected, { once: true })
-        ipcRenderer.postMessage('ds-bot:computer-live', { conversation, display }, [port2])
+        ipcRenderer.postMessage('ds-bot:computer-live', { conversation, display, lease }, [port2])
         port1.postMessage('read')
         return {
           send: data => port1.postMessage(data),

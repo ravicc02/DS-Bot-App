@@ -49,13 +49,14 @@ export function openLiveDesktop({ binary, prefix, id, env, port, signal }) {
   port.on('message', async ({ data }) => {
     if (closed) return
     try {
-      if (data === 'read' && !reading) {
+      if (data === 'read') {
+        if (reading) return
         reading = true
         const next = await output.next()
         reading = false
         if (next.done) return // The child close event records its exit before closing the port.
         if (!closed) port.postMessage(Uint8Array.from(next.value))
-      } else if (data instanceof Uint8Array && data.length > 0 && data.length <= 64 * 1024 && child.stdin.writableLength < 256 * 1024) {
+      } else if (data instanceof Uint8Array && data.length > 0 && data.length <= 64 * 1024 && child.stdin.writableLength + data.length <= 1024 * 1024) {
         child.stdin.write(data)
       } else void close()
     } catch { void close() }

@@ -450,7 +450,8 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     const previous = log().length
     const state = await api('state', {})
     const session = state.bots.find(bot => bot.id === state.mainBotId).sessionId
-    const marker = `fixture-${target}-${Date.now()}`
+    const started = Date.now()
+    const marker = `fixture-${target}-${started}`
     const mode = !readInput ? 'observe' : point ? 'replace-local' : 'replace-private'
     await api('send', { sessionId: state.mainBotId, text: `Computer smoke: ${mode} ${marker}${point ? ` ${point.x} ${point.y}` : ''}` })
     try {
@@ -480,6 +481,12 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     let verification
     while (Date.now() < deadline) {
       const rows = log().slice(previous)
+      if (target === 'private') {
+        for (const { toolNames } of rows.filter(row => row.toolNames?.includes('computer_observe'))) {
+          assert.ok(toolNames.every(name => name.startsWith('computer_') || name === 'ask_user'),
+            `The private desktop exposed unrelated tools: ${toolNames.join(', ')}`)
+        }
+      }
       const sawImage = rows.some(row => row.images > 0 && row.out?.some(part => readInput
         ? point ? part.name === 'computer_click' && part.input?.x === point.x && part.input?.y === point.y
           : part.name === 'computer_type' && part.input?.text === 'replace-me'
@@ -490,7 +497,7 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
       const turnFinished = !current.work.turns[session]
       verification = { sawImage, sawShortcut, turnFinished, inputReceived: input !== undefined, inputMatches: input === marker }
       if (sawImage && sawShortcut && turnFinished && (!readInput || input === marker)) {
-        console.log(`check-packed: the mock model received a real ${target} desktop screenshot${readInput ? ' and replaced input using a keyboard shortcut' : ''} after approval`)
+        console.log(`check-packed: the mock model received a real ${target} desktop screenshot${readInput ? ' and replaced input using a keyboard shortcut' : ''} after approval (${Date.now() - started} ms)`)
         return
       }
       await sleep(250)
@@ -734,6 +741,7 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     await authorizePrivate()
     await waitView(frameReady, 'the first desktop frame after authorizing again')
     console.log('check-packed: minimizing cleared the desktop grant and restoring allowed a fresh preview')
+    const takeoverStarted = Date.now()
     await click(pane, 'Take control', '接管')
     try {
       await waitView(activeFrame, 'human control in the main window')
@@ -741,6 +749,7 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
       const panel = await evaluate("document.querySelector('.bt-computer')?.innerText")
       throw new Error(`${error.message}: ${panel}`, { cause: error })
     }
+    const firstLiveFrame = Date.now()
     const path = '/home/cua/workspace/viewer-check.txt'
     await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server',
       '--title=DS Bot viewer input', '-x', 'sh', '-c', 'IFS= read -r line && printf "%s" "$line" > "$1"', 'fixture', path)
@@ -758,6 +767,14 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
       await sleep(200)
     }
     assert.equal(typed, 'ds')
+    console.log(`check-packed: the private desktop accepted human input after taking control (${firstLiveFrame - takeoverStarted} ms to first live frame)`)
+    if (process.env.DS_BOT_PACKED_DESKTOP_SESSION_ONLY === '1') {
+      await reconnectDesktop()
+      await click(pane, 'Hand back', '交还')
+      await waitView(`${frameReady} && !(${activeFrame})`, 'the desktop preview after hand-back')
+      await checkPrivateBot()
+      return
+    }
     const html = `<title>Desktop input fixture</title><style>
       body{height:4000px;width:4000px;user-select:none} input{position:fixed;inset:0;width:320px;height:40px;margin:auto}
       </style><input aria-label="Desktop input fixture"><script>
@@ -1017,14 +1034,8 @@ print((value or b'').decode(), end='')
     await cdp.call('Input.dispatchMouseEvent', { type: 'mouseWheel', ...pointer, deltaX: 120, deltaY: 0 })
     await verifyInput('Horizontal scroll verified')
     console.log('check-packed: the live viewer clicked, pasted, double-clicked, right-clicked, middle-clicked, dragged, and scrolled both axes in Chromium')
-    await runDocker('exec', container, 'pkill', '-f', '[s]ocket.create_connection')
-    const takeControl = byText(pane, ['Take control', '接管'])
-    await waitView(`${frameReady} && !(${activeFrame}) && (${takeControl})?.disabled === false`,
-      'the desktop preview after losing the live connection')
-    await click(pane, 'Take control', '接管')
-    await waitView(activeFrame, 'the reconnected live desktop')
+    await reconnectDesktop()
     await waitView(`!(${clipboardText})`, 'the new connection starts with the clipboard panel closed')
-    console.log('check-packed: losing the live connection restored the preview and allowed a new takeover')
     await enterFullscreen()
     await click(`${fullscreenBar} button`, 'Hand back', '\u4ea4\u8fd8')
     await waitView(`${frameReady} && !(${activeFrame}) && !!(${byText(`${fullscreenBar} button`, ['Take control', '\u63a5\u7ba1'])})`,
@@ -1032,12 +1043,25 @@ print((value or b'').decode(), end='')
     await click(`${fullscreenBar} button`, 'Exit full screen', '\u9000\u51fa\u5168\u5c4f')
     await waitView(`!document.fullscreenElement && ${frameReady}`, 'the desktop preview after exiting full screen')
     console.log('check-packed: private desktop rendered, accepted input, and handed control back in the main window')
-    await closePane()
-    const botInput = '/home/cua/workspace/bot-check.txt'
-    await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server',
-      '--title=DS Bot model input', '-x', 'sh', '-c', 'IFS= read -r line && printf "%s" "$line" > "$1"', 'fixture', botInput)
-    await waitForWindow(container, 'DS Bot model input')
-    await checkBotDesktop('private', () => runDocker('exec', container, 'cat', botInput).then(({ stdout }) => stdout, () => undefined))
+    async function reconnectDesktop() {
+      await runDocker('exec', container, 'pkill', '-f', '[s]ocket.create_connection')
+      const takeControl = byText(pane, ['Take control', '接管'])
+      await waitView(`${frameReady} && !(${activeFrame}) && (${takeControl})?.disabled === false`,
+        'the desktop preview after losing the live connection')
+      const started = Date.now()
+      await click(pane, 'Take control', '接管')
+      await waitView(activeFrame, 'the reconnected live desktop')
+      console.log(`check-packed: losing the live connection restored the preview and allowed a new takeover (${Date.now() - started} ms to first live frame)`)
+    }
+    async function checkPrivateBot() {
+      await closePane()
+      const botInput = '/home/cua/workspace/bot-check.txt'
+      await runDocker('exec', '-d', container, '/usr/bin/xfce4-terminal', '--disable-server',
+        '--title=DS Bot model input', '-x', 'sh', '-c', 'IFS= read -r line && printf "%s" "$line" > "$1"', 'fixture', botInput)
+      await waitForWindow(container, 'DS Bot model input')
+      await checkBotDesktop('private', () => runDocker('exec', container, 'cat', botInput).then(({ stdout }) => stdout, () => undefined))
+    }
+    await checkPrivateBot()
     await openPane()
     const previousPart = (await api('state', {})).bots.find(bot => bot.id === state.mainBotId).sessionId
     const workDir = join(work, 'rollover-workspace')
@@ -1327,12 +1351,10 @@ print((value or b'').decode(), end='')
       await runDocker('exec', second, 'sh', '-c', 'printf isolation > /home/cua/workspace/scope-check.txt')
       await switchBot(firstRow)
       await authorizePrivate()
-      await click(pane, 'Refresh preview', '刷新预览')
       await waitView("/All private desktops|已达运行上限/.test(document.querySelector('.bt-computer [role=alert]')?.textContent ?? '')", 'the private desktop instance limit')
       await openSettings()
       await setLimit('2')
       await closeSettings()
-      await click(pane, 'Refresh preview', '刷新预览')
       await waitView(frameReady, 'the first Bot desktop frame after increasing the limit')
       const first = await assertScope(state.mainBotId)
       assert.notEqual(first, second)
