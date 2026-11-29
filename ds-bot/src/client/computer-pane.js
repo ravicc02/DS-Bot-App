@@ -1,4 +1,4 @@
-import { createElement as h, useLayoutEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { LiveDesktop } from './computer-live.js'
 import { DesktopWorkspace } from './computer-workspace.js'
 import { call } from './api.js'
@@ -31,11 +31,12 @@ function DesktopTextEntry({ sendText }) {
   h('button', { type: 'submit', className: 'bt-browser-retry', disabled: !sendText || !text }, t('Send to desktop')))
 }
 
-export function ComputerScreen({ subject, conversation, members, bots, name, openSettings }) {
+export function ComputerScreen({ subject, conversation, members, bots, name, openSettings, openPermissions, approvalKey }) {
   const bridge = window.dsBotApp?.computer
   const [state, setState] = useState({})
   const group = Array.isArray(members)
   const operator = group ? undefined : subject
+  const [blockedApprovals, setBlockedApprovals] = useState([])
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
   const [previewError, setPreviewError] = useState('')
@@ -53,6 +54,17 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
     document.addEventListener('fullscreenchange', changed)
     return () => document.removeEventListener('fullscreenchange', changed)
   }, [])
+
+  useEffect(() => {
+    if (!bridge) return undefined
+    const scope = new AbortController()
+    void call('computer-approval-status', { subject }, scope.signal).then(({ blocked }) => {
+      if (!scope.signal.aborted) setBlockedApprovals(blocked)
+    }, () => {
+      if (!scope.signal.aborted) setBlockedApprovals([])
+    })
+    return () => scope.abort()
+  }, [bridge, subject, approvalKey])
 
   function showWorkspace(open) {
     if (lifetime.current) {
@@ -200,6 +212,7 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
   const desktopPlace = PLACES.find(item => item.target && item.target === state.target)
   const activePlace = desktopPlace ? (place === 'auto' && desktopPlace.id === 'private' ? 'auto' : desktopPlace.id)
     : place === 'off' ? 'off' : 'auto'
+  const blockedMembers = members?.filter(member => blockedApprovals.includes(member.id)) ?? []
   const targetLabel = desktopPlace && t(group ? 'Shared group desktop' : desktopPlace.label)
   const live = state.target === 'private-desktop' && state.status === 'user' && state.userLease && typeof bridge.live === 'function'
   const busy = Boolean(pending)
@@ -316,6 +329,11 @@ export function ComputerScreen({ subject, conversation, members, bots, name, ope
           ...PLACES.map(({ id, label, Icon }) => h('button', { key: id, type: 'button', 'aria-pressed': activePlace === id,
             disabled: id === 'off' ? pending === 'off' || (!state.target && !pending) : busy,
             onClick: () => selectPlace(id) }, h(Icon), t(label)))),
+      (group ? blockedMembers.length > 0 : blockedApprovals.includes(subject)) ? h('div', { className: 'bt-computer-location-heading' },
+        h('span', { className: 'bt-set-hint', role: 'status' }, group
+          ? t('Desktop approval prompts are off for {names}.', { names: blockedMembers.map(member => member.name).join(t(', ')) })
+          : t('Desktop approval prompts are off for this conversation.')),
+        h('button', { type: 'button', className: 'bt-more', onClick: openPermissions }, t('Open permission settings'))) : null,
       error || previewError ? h('p', { className: 'bt-error', role: 'alert' }, error || previewError) : null),
     workspace ? h(DesktopWorkspace, { bridge, bots: bots ?? [], primary: subject, onClose: () => showWorkspace(false) }) : null)
 }

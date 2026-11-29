@@ -7,6 +7,9 @@ export const NAMESPACE = 'ds-bot'
 const ZH = {
   "Computer": "电脑",
   "Computer and browser": "电脑与浏览器",
+  "Desktop approval prompts are off for this conversation.": "当前会话关闭了桌面审批提示。",
+  "Desktop approval prompts are off for {names}.": "这些 Bot 在本群聊中的桌面审批提示已关闭：{names}。",
+  "Open permission settings": "打开权限设置",
   "Computer and browser settings": "电脑与浏览器设置",
   "Browser tabs": "浏览器标签页",
   "{name}’s screen": "{name} 的屏幕",

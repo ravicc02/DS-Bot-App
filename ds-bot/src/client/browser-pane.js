@@ -626,6 +626,9 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, deskto
     else if (view === 'computer') body = h(ComputerScreen, {
       subject, conversation, bots: roster.bots, name: bot?.name ?? group?.name,
       members: group?.members.map(id => roster.byId[id]).filter(Boolean),
+      approvalKey: JSON.stringify([roster.permissions?.defaultPreset, group?.permission,
+        bot ? [currentPart(bot), bot.permission] : group?.members.map(id => [id, roster.byId[id]?.permission])]),
+      openPermissions: () => actions.showDetails(pane.id, 'permissions'),
       openSettings: resume => actions.openSettings('browser', resume ? 'private-desktop' : null, resume),
     })
     else body = h(ComputerFiles, { sessionId: bot ? currentPart(bot) : pane.id, group: Boolean(group), workDir: (bot ?? group).workDir,
@@ -635,7 +638,7 @@ export function BotPanel({ pane, leaving, room, overlay, roster, actions, deskto
   } else if (view === 'side') {
     content = h('div', { key: `side:${sideChat.id}`, className: 'bt-panel-view' }, h(SideChatView, { subject, chat: sideChat, actions }))
   } else {
-    content = h('div', { key: `details:${pane.id}:${pane.renaming ? 'rename' : ''}:${pane.tab === 'settings' ? 'settings' : ''}`, className: 'bt-panel-view' },
+    content = h('div', { key: `details:${pane.id}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
       h(DetailsDrawer, { sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip: showHeader,
         roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages }))
   }

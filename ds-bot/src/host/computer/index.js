@@ -3,9 +3,11 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { browserOutput } from '../browser/mount.js'
 import { computerImageName } from './images.js'
+import { HISTORY_TIMEOUT_MS } from '../constants.js'
 
 const unavailable = () => new Error('Computer control is unavailable on this host.')
 const ended = () => new Error('Computer control ended. Select a target again in the conversation.')
+const approvalPolicy = (approval, session) => (session && approval.overrideOf?.(session)) ?? approval.config?.policy ?? 'ask'
 const field = type => ({ type, required: true })
 const button = { type: 'string', enum: ['left', 'right', 'middle'] }
 const specs = [
@@ -100,7 +102,7 @@ export function installComputer(rt, relay) {
 
   function contextOf(id) {
     const bot = rt.botOf(id)
-    if (bot) return { conversation: 'bot-' + bot.id }
+    if (bot) return { conversation: 'bot-' + bot.id, bot }
     const room = rt.roomOf(id)
     if (room) return { conversation: 'room-' + room.id, room }
     throw new Error('This conversation is no longer available.')
@@ -180,9 +182,44 @@ export function installComputer(rt, relay) {
     } catch { return false }
   }
 
-  rt.computerChannel = async (op, body) => {
+  async function blockedApprovals({ bot, room, conversation }, signal) {
+    const approval = ctx.get('approval')
+    if (!approval?.request) return []
+    const presets = ctx.get('permissionPresets')
+    const members = room ? room.members.map(id => rt.botOf(id)).filter(Boolean) : [bot]
+    const timeout = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+    const scope = signal ? AbortSignal.any([timeout, signal]) : timeout
+    const blocked = []
+    for (const member of members) {
+      if (scope.aborted) break
+      const sessionId = room ? room.sessions?.[member.id] : rt.chatOf(member.id)
+      let policy
+      try {
+        if (sessionId === undefined) {
+          const preset = room?.permission ?? member.permission ?? presets?.defaultPreset
+          policy = (preset && presets?.resolve(preset).approval) ?? approvalPolicy(approval)
+        } else {
+          if (conversationOf(sessionId) !== conversation) continue
+          const session = ctx.sessions?.get(sessionId)
+          if (session) policy = approvalPolicy(approval, session)
+          else {
+            const seen = await ctx.sessionController?.inspect?.(sessionId, scope)
+            if (!seen || scope.aborted || conversationOf(sessionId) !== conversation) continue
+            const lastPolicy = seen.events.findLast(event => event.type === 'approval/policy')
+            policy = lastPolicy?.data.policy ?? approvalPolicy(approval)
+          }
+        }
+      } catch { continue }
+      if (policy === 'never') blocked.push(member.id)
+    }
+    return blocked
+  }
+
+  rt.computerChannel = async (op, body, signal) => {
     const subject = String(body.subject ?? '')
-    const { conversation, room } = contextOf(subject)
+    const context = contextOf(subject)
+    const { conversation, room } = context
+    if (op === 'approval-status') return { blocked: await blockedApprovals(context, signal) }
     if (op === 'status') return call({ op, conversation })
     if (op === 'stop') return stop(conversation)
     if (op === 'select') {
@@ -241,6 +278,7 @@ export function installComputer(rt, relay) {
       current()
       if (privateTurns.has(session) && grant.target !== 'private-desktop') throw ended()
       if (turn.claim && turn.claim.token !== grant.token) throw ended()
+      if (turn.approvalFailure) throw turn.approvalFailure
       if (kind !== 'observe' && !turn.observed) throw new Error('Observe the selected computer before sending input.')
       const route = kind === 'observe' ? await assertVision(exec) : undefined
       current()
@@ -250,6 +288,7 @@ export function installComputer(rt, relay) {
         turn.attempted = true
         turn.authorizing = true
         try {
+          const policy = approvalPolicy(approval, exec.agent.session)
           const outcome = await approval.request({
             agent: exec.agent, toolName: exec.name, callId: exec.callId,
             reason: 'Allow this Bot to use the selected computer for this turn?',
@@ -257,7 +296,17 @@ export function installComputer(rt, relay) {
             signal: AbortSignal.any([exec.signal, grant.abort.signal, turn.abort.signal]),
           })
           current()
-          if (outcome !== 'allowed-once') throw new Error('Computer control was not approved for this turn.')
+          if (outcome !== 'allowed-once') {
+            let message = 'No approval interface could answer this request. Open this conversation in DS Bot and start a new turn.'
+            if (outcome === 'cancelled') message = 'The computer approval was cancelled.'
+            if (outcome === 'rejected') {
+              message = policy === 'never'
+                ? 'This session blocks approval prompts. Ask the user to choose a permission preset that allows prompts in the Bot or group settings, then start a new turn.'
+                : 'Computer control was not approved for this turn.'
+            }
+            turn.approvalFailure = new Error(message)
+            throw turn.approvalFailure
+          }
           turn.grant = grant
           turn.claim = { conversation, token: grant.token, owner: { session, turn: turn.id } }
         } finally { turn.authorizing = false }

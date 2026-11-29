@@ -44,6 +44,9 @@ var NAMESPACE = "ds-bot";
 var ZH = {
   "Computer": "电脑",
   "Computer and browser": "电脑与浏览器",
+  "Desktop approval prompts are off for this conversation.": "当前会话关闭了桌面审批提示。",
+  "Desktop approval prompts are off for {names}.": "这些 Bot 在本群聊中的桌面审批提示已关闭：{names}。",
+  "Open permission settings": "打开权限设置",
   "Computer and browser settings": "电脑与浏览器设置",
   "Browser tabs": "浏览器标签页",
   "{name}’s screen": "{name} 的屏幕",
@@ -15322,12 +15325,12 @@ function roomSubtitle(room2, roster) {
   const admin = roster.byId[room2.admin];
   return [t("{count} members", { count: room2.members.length }), admin ? t("Admin {name}", { name: admin.name }) : t("No admin")].join(" · ");
 }
-function GroupPermission({ room: room2, catalog, update }) {
+function GroupPermission({ room: room2, catalog, update, recovery = false }) {
   if (!catalog?.options?.length) return null;
   const shared2 = room2.permission !== void 0;
   return (0, import_react38.createElement)(
     Card2,
-    { title: t("Permissions") },
+    { title: recovery ? null : t("Permissions") },
     (0, import_react38.createElement)(SwitchRow, {
       label: t("Same for every member"),
       hint: t("Replaces each member's own permissions in this group."),
@@ -15337,7 +15340,7 @@ function GroupPermission({ room: room2, catalog, update }) {
     shared2 ? (0, import_react38.createElement)(
       "div",
       { className: "bt-set-row bt-bs-row bt-bs-stack bt-gs-perm bt-veil" },
-      (0, import_react38.createElement)(PermissionPicker, { catalog, saved: room2.permission, onPick: (permission) => update({ permission }) })
+      (0, import_react38.createElement)(PermissionPicker, { catalog, saved: room2.permission, repick: recovery, onPick: (permission) => update({ permission }) })
     ) : null
   );
 }
@@ -19218,15 +19221,15 @@ var hostOf2 = (url) => {
 };
 var shortUrl = (url) => String(url ?? "").replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "");
 var EMPTY_TABS = { ids: [], active: null };
-function PermissionRow({ bot, roster, actions, run: run2 }) {
+function PermissionRow({ bot, roster, actions, run: run2, recovery = false }) {
   const catalog = roster.permissions;
   if (!catalog?.options?.length) return null;
   return (0, import_react51.createElement)(
     "div",
     { className: "bt-drawer-permission" },
-    (0, import_react51.createElement)("div", { className: "bt-section-title" }, t("Permissions")),
+    recovery ? null : (0, import_react51.createElement)("div", { className: "bt-section-title" }, t("Permissions")),
     // A Bot without its own preset may run on another one set in DSH, so its first pick always applies.
-    (0, import_react51.createElement)(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === void 0, onPick: (permission) => run2(actions.updateBot(bot.id, { permission })) })
+    (0, import_react51.createElement)(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: recovery || bot.permission === void 0, onPick: (permission) => run2(actions.updateBot(bot.id, { permission })) })
   );
 }
 function RunStats({ bot, part, running, actions }) {
@@ -19422,14 +19425,14 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
   const isMainBot = isMainOf(roster, owner?.id);
   const tab = startTab === "browser" && owner && !(roster.browser === true && actions.browserShow) ? "browser" : "details";
   const room2 = roster.roomsById[sessionId];
-  const [view, setView] = (0, import_react51.useState)(startTab === "settings" && (owner || room2) ? "settings" : "overview");
+  const [view, setView] = (0, import_react51.useState)((owner || room2) && ["settings", "permissions"].includes(startTab) ? startTab : "overview");
   const [editing, setEditing] = (0, import_react51.useState)(Boolean(startRenaming && (roster.byId[sessionId] || roster.roomsById[sessionId])));
   const [draftName, setDraftName] = (0, import_react51.useState)(roster.byId[sessionId]?.name ?? (roster.roomsById[sessionId]?.named ? roster.roomsById[sessionId].name : ""));
   const [copied, setCopied] = (0, import_react51.useState)(false);
   const [error, setError] = (0, import_react51.useState)("");
   const glide = useGlide(tab);
   const last = (0, import_react51.useRef)({ view, tab, move: void 0 });
-  if (last.current.view !== view) last.current = { view, tab, move: view === "settings" ? "in" : "out" };
+  if (last.current.view !== view) last.current = { view, tab, move: view === "overview" ? "out" : "in" };
   else if (last.current.tab !== tab) last.current = { view, tab, move: "tab" };
   const move = last.current.move;
   const side = move === "tab" ? void 0 : move;
@@ -19454,21 +19457,21 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, a
     });
   };
   const errorLine = error ? (0, import_react51.createElement)("div", { className: "bt-error", role: "alert", style: { padding: 0 } }, error) : null;
-  if ((bot || room2) && view === "settings") {
+  if ((bot || room2) && view !== "overview") {
+    const recovery = view === "permissions";
+    const title = recovery ? "Permissions" : bot ? "Settings" : "Group settings";
+    let body;
+    if (recovery) body = bot ? (0, import_react51.createElement)(PermissionRow, { bot, roster, actions, run: run2, recovery }) : (0, import_react51.createElement)(GroupPermission, { room: room2, catalog: roster.permissions, recovery, update: (patch) => run2(actions.updateRoom(room2.id, patch)) });
+    else body = bot ? (0, import_react51.createElement)(BotSettingsForm, { bot, roster, actions, run: run2 }) : (0, import_react51.createElement)(GroupSettingsForm, { room: room2, roster, actions, run: run2, onDeleted: close });
     return [
       (0, import_react51.createElement)(
         "div",
         { key: "head", className: "bt-subhead", "data-move": move },
         (0, import_react51.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Back to details"), onClick: () => setView("overview") }, (0, import_react51.createElement)(ChevronLeftIcon)),
-        (0, import_react51.createElement)("span", { className: "bt-subhead-title" }, bot ? t("Settings") : t("Group settings")),
+        (0, import_react51.createElement)("span", { className: "bt-subhead-title" }, t(title)),
         hasStrip ? null : (0, import_react51.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close details"), onClick: close }, (0, import_react51.createElement)(CloseIcon))
       ),
-      (0, import_react51.createElement)(
-        "div",
-        { key: "set-body", className: "bt-drawer-body bt-set-body", "data-move": move },
-        errorLine,
-        bot ? (0, import_react51.createElement)(BotSettingsForm, { bot, roster, actions, run: run2 }) : (0, import_react51.createElement)(GroupSettingsForm, { room: room2, roster, actions, run: run2, onDeleted: close })
-      )
+      (0, import_react51.createElement)("div", { key: "set-body", className: "bt-drawer-body bt-set-body", "data-move": move }, errorLine, body)
     ];
   }
   const more = drawerMenuKeys({
@@ -24405,11 +24408,12 @@ function DesktopTextEntry({ sendText }) {
     (0, import_react54.createElement)("button", { type: "submit", className: "bt-browser-retry", disabled: !sendText || !text }, t("Send to desktop"))
   );
 }
-function ComputerScreen({ subject, conversation, members, bots, name, openSettings }) {
+function ComputerScreen({ subject, conversation, members, bots, name, openSettings, openPermissions, approvalKey }) {
   const bridge = window.dsBotApp?.computer;
   const [state, setState] = (0, import_react54.useState)({});
   const group = Array.isArray(members);
   const operator = group ? void 0 : subject;
+  const [blockedApprovals, setBlockedApprovals] = (0, import_react54.useState)([]);
   const [pending2, setPending] = (0, import_react54.useState)("");
   const [error, setError] = (0, import_react54.useState)("");
   const [previewError, setPreviewError] = (0, import_react54.useState)("");
@@ -24426,6 +24430,16 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
     document.addEventListener("fullscreenchange", changed);
     return () => document.removeEventListener("fullscreenchange", changed);
   }, []);
+  (0, import_react54.useEffect)(() => {
+    if (!bridge) return void 0;
+    const scope = new AbortController();
+    void call("computer-approval-status", { subject }, scope.signal).then(({ blocked }) => {
+      if (!scope.signal.aborted) setBlockedApprovals(blocked);
+    }, () => {
+      if (!scope.signal.aborted) setBlockedApprovals([]);
+    });
+    return () => scope.abort();
+  }, [bridge, subject, approvalKey]);
   function showWorkspace(open) {
     if (lifetime.current) {
       lifetime.current.workspace = open;
@@ -24574,6 +24588,7 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
   if (!bridge) return null;
   const desktopPlace = PLACES.find((item) => item.target && item.target === state.target);
   const activePlace = desktopPlace ? place === "auto" && desktopPlace.id === "private" ? "auto" : desktopPlace.id : place === "off" ? "off" : "auto";
+  const blockedMembers = members?.filter((member) => blockedApprovals.includes(member.id)) ?? [];
   const targetLabel = desktopPlace && t(group ? "Shared group desktop" : desktopPlace.label);
   const live = state.target === "private-desktop" && state.status === "user" && state.userLease && typeof bridge.live === "function";
   const busy = Boolean(pending2);
@@ -24735,6 +24750,12 @@ function ComputerScreen({ subject, conversation, members, bots, name, openSettin
           onClick: () => selectPlace(id)
         }, (0, import_react54.createElement)(Icon), t(label)))
       ),
+      (group ? blockedMembers.length > 0 : blockedApprovals.includes(subject)) ? (0, import_react54.createElement)(
+        "div",
+        { className: "bt-computer-location-heading" },
+        (0, import_react54.createElement)("span", { className: "bt-set-hint", role: "status" }, group ? t("Desktop approval prompts are off for {names}.", { names: blockedMembers.map((member) => member.name).join(t(", ")) }) : t("Desktop approval prompts are off for this conversation.")),
+        (0, import_react54.createElement)("button", { type: "button", className: "bt-more", onClick: openPermissions }, t("Open permission settings"))
+      ) : null,
       error || previewError ? (0, import_react54.createElement)("p", { className: "bt-error", role: "alert" }, error || previewError) : null
     ),
     workspace ? (0, import_react54.createElement)(DesktopWorkspace, { bridge, bots: bots ?? [], primary: subject, onClose: () => showWorkspace(false) }) : null
@@ -25536,6 +25557,12 @@ function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, deskto
       bots: roster.bots,
       name: bot?.name ?? group?.name,
       members: group?.members.map((id) => roster.byId[id]).filter(Boolean),
+      approvalKey: JSON.stringify([
+        roster.permissions?.defaultPreset,
+        group?.permission,
+        bot ? [currentPart(bot), bot.permission] : group?.members.map((id) => [id, roster.byId[id]?.permission])
+      ]),
+      openPermissions: () => actions.showDetails(pane.id, "permissions"),
       openSettings: (resume) => actions.openSettings("browser", resume ? "private-desktop" : null, resume)
     });
     else body = (0, import_react55.createElement)(ComputerFiles, {
@@ -25556,7 +25583,7 @@ function BotPanel({ pane, leaving, room: room2, overlay, roster, actions, deskto
   } else {
     content = (0, import_react55.createElement)(
       "div",
-      { key: `details:${pane.id}:${pane.renaming ? "rename" : ""}:${pane.tab === "settings" ? "settings" : ""}`, className: "bt-panel-view" },
+      { key: `details:${pane.id}:${pane.renaming ? "rename" : ""}:${pane.tab ?? ""}`, className: "bt-panel-view" },
       (0, import_react55.createElement)(DetailsDrawer, {
         sessionId: pane.id,
         startRenaming: pane.renaming,

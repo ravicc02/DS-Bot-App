@@ -7,13 +7,14 @@ function fixture(requestComputer, { delegateSelect = false } = {}) {
   const listeners = new Map()
   const calls = []
   const approvals = []
+  const approval = { request: request => { approvals.push(request); return approvals.respond(request) } }
   let reset
   const rt = {
     ctx: {
       on: (name, handler) => listeners.set(name, handler),
       effect() {},
       get: name => ({
-        approval: { request: request => { approvals.push(request); return approvals.respond(request) } },
+        approval,
         attachments: { saveImage: async image => ({ ...image, attachmentId: 'shot' }) },
       })[name],
       llm: { resolveModelInfo: async () => ({ inputModalities: ['image'] }) },
@@ -35,7 +36,7 @@ function fixture(requestComputer, { delegateSelect = false } = {}) {
   const session = { id: 'private', requestHeader: () => ({ config: { provider: 'test', model: 'vision' } }) }
   const observe = rt.teamTools.find(tool => tool.name === 'computer_observe')
   return {
-    rt, calls, approvals, reset,
+    rt, calls, approval, approvals, reset,
     select: token => rt.computerChannel('select', { subject: 'bot', token }),
     turn: (type, id = session.id) => listeners.get('session/event')({ ...session, id }, { type }),
     selectGroup: operator => rt.computerChannel('select', { subject: 'room', token: 'group', operator }),
@@ -65,6 +66,67 @@ test('desktop navigation cancels pending approval and refuses the old turn', asy
   test.turn('turn/start')
   await test.observe()
   assert.deepEqual(test.calls.map(call => call.op), ['select', 'select', 'action'])
+})
+
+test('computer approval explains why a request failed without retrying or touching the desktop', async () => {
+  for (const [override, defaultPolicy, outcome, message] of [
+    ['never', 'ask', 'rejected', /blocks approval prompts/u],
+    [undefined, 'never', 'rejected', /blocks approval prompts/u],
+    ['ask', 'never', 'rejected', /was not approved/u],
+    ['ask', 'ask', 'unavailable', /No approval interface/u],
+    ['ask', 'ask', 'cancelled', /approval was cancelled/u],
+  ]) {
+    const test = fixture()
+    test.approval.overrideOf = session => {
+      assert.equal(session.id, 'private')
+      return override
+    }
+    test.approval.config = { policy: defaultPolicy }
+    test.approvals.respond = async () => outcome
+    await test.select('first')
+    test.turn('turn/start')
+    await assert.rejects(test.observe(), message)
+    await assert.rejects(test.observe(), message)
+    assert.equal(test.approvals.length, 1)
+    assert.deepEqual(test.calls.map(call => call.op), ['select'])
+  }
+})
+
+test('desktop approval status follows effective policies in private and hidden group sessions', async () => {
+  const { rt, approval, calls } = fixture()
+  const bots = new Map([
+    ['bot', { id: 'bot', permission: 'full' }],
+    ['one', { id: 'one', permission: 'full' }],
+    ['two', { id: 'two', permission: 'workspace' }],
+    ['three', { id: 'three' }],
+  ])
+  const room = { id: 'room', members: ['one', 'two', 'three'], sessions: { one: 'a' }, permission: 'full' }
+  rt.botOf = id => bots.get(id)
+  rt.roomOf = id => id === room.id ? room : undefined
+  rt.groupOwners.set('a', { botId: 'one', roomId: 'room' })
+  const policies = new Map([['private', 'ask'], ['a', 'ask']])
+  rt.resolveAgent = () => assert.fail('Reading approval status must not activate a session')
+  rt.ctx.sessions = { get: id => id === 'private' ? { id } : undefined }
+  rt.ctx.sessionController = { inspect: async id => ({ events: [
+    { type: 'approval/policy', data: { policy: 'never' } },
+    { type: 'approval/policy', data: { policy: policies.get(id) } },
+  ] }) }
+  approval.overrideOf = session => policies.get(session.id)
+  approval.config = { policy: 'never' }
+  const get = rt.ctx.get
+  rt.ctx.get = name => name === 'permissionPresets'
+    ? { defaultPreset: 'workspace', resolve: preset => ({ approval: preset === 'full' ? 'never' : 'ask' }) }
+    : get(name)
+  const status = subject => rt.computerChannel('approval-status', { subject })
+  assert.deepEqual(await status('bot'), { blocked: [] })
+  assert.deepEqual(await status('room'), { blocked: ['two', 'three'] })
+  delete room.permission
+  assert.deepEqual(await status('room'), { blocked: [] })
+  policies.set('a', 'never')
+  policies.delete('private')
+  assert.deepEqual(await status('bot'), { blocked: ['bot'] })
+  assert.deepEqual(await status('room'), { blocked: ['one'] })
+  assert.deepEqual(calls, [])
 })
 
 test('a private turn stays isolated after revoking or switching its desktop', async () => {

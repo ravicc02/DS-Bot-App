@@ -23,16 +23,16 @@ export function roomSubtitle(room, roster) {
 
 // One preset for every member in the group, or each member's own. Turning it on starts
 // from DSH's default preset.
-function GroupPermission({ room, catalog, update }) {
+export function GroupPermission({ room, catalog, update, recovery = false }) {
   if (!catalog?.options?.length) return null
   const shared = room.permission !== undefined
-  return h(Card, { title: t('Permissions') },
+  return h(Card, { title: recovery ? null : t('Permissions') },
     h(SwitchRow, {
       label: t('Same for every member'), hint: t("Replaces each member's own permissions in this group."), on: shared,
       onChange: on => update({ permission: on ? catalog.defaultPreset ?? catalog.options[0].value : null }),
     }),
     shared ? h('div', { className: 'bt-set-row bt-bs-row bt-bs-stack bt-gs-perm bt-veil' },
-      h(PermissionPicker, { catalog, saved: room.permission, onPick: permission => update({ permission }) })) : null)
+      h(PermissionPicker, { catalog, saved: room.permission, repick: recovery, onPick: permission => update({ permission }) })) : null)
 }
 
 // A group chat's settings as grouped cards: its name and notice, who answers, its
