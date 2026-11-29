@@ -38,6 +38,8 @@ const AVATAR_PARAM = {
   description: 'Profile picture: a local image path (a relative path starts in your working folder) or a data URL. PNG, JPEG, WebP, or GIF; square, 256x256 recommended, up to 120 KB. Images are not resized.',
 }
 const WORKING_DIRECTORY_TOOL = 'working_directory'
+const PRIVATE_DESKTOP_TOOLS = ['computer_observe', 'computer_click', 'computer_drag', 'computer_type', 'computer_key', 'computer_hotkey', 'computer_scroll', 'ask_user']
+const PRIVATE_DESKTOP_GUIDANCE = 'Use the computer tools for this private desktop turn. Observe the selected desktop before providing input.'
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -821,15 +823,17 @@ export function install(rt) {
   // refuses calls. The assembly filter goes on every Bot Session whether or not
   // the tools are served yet: subagent's own agent/created listener can run
   // after this one.
+  const privateDesktopToolBlocked = (session, name) => rt.usesPrivateDesktop?.(session) && !PRIVATE_DESKTOP_TOOLS.includes(name)
   const filterBotAssembly = (agent, held) => {
     if (held.filtered === true || typeof agent.ctx?.on !== 'function') return
     const dispose = agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
       const assembled = await next()
-      return {
-        ...assembled,
-        tools: assembled.tools.filter(tool => !HIDDEN_TOOLS.includes(tool.name)),
-        sections: assembled.sections.filter(section => !HIDDEN_SECTIONS.has(section.name)),
-      }
+      const session = agent.session?.id
+      const privateDesktop = rt.usesPrivateDesktop?.(session)
+      const sections = assembled.sections.filter(section => !HIDDEN_SECTIONS.has(section.name)
+        && (!privateDesktop || !section.name.startsWith('tool:') || !privateDesktopToolBlocked(session, section.name.slice(5))))
+      if (privateDesktop) sections.push({ name: 'ds-bot:private-desktop', text: PRIVATE_DESKTOP_GUIDANCE })
+      return { ...assembled, sections, tools: assembled.tools.filter(tool => !HIDDEN_TOOLS.includes(tool.name) && !privateDesktopToolBlocked(session, tool.name)) }
     })
     held.filtered = true
     if (typeof dispose === 'function') held.disposers.push(dispose)
@@ -892,6 +896,7 @@ export function install(rt) {
   // the guard refuses the question and delegation tools in any Bot Session, and a
   // goal made there is blocked.
   ctx.tools.guard((exec) => {
+    if (privateDesktopToolBlocked(exec.agent?.session?.id ?? exec.agent?.id, exec.name)) return PRIVATE_DESKTOP_GUIDANCE
     if (!rt.isBotSession(exec.agent?.id)) return undefined
     if (exec.name === BLOCKING_QUESTION_TOOL) return `Bots cannot use ${BLOCKING_QUESTION_TOOL}. Ask with ask_user in your own chat, or ask in your reply.`
     return DELEGATION_TOOLS.includes(exec.name) ? DELEGATION_REFUSAL : undefined

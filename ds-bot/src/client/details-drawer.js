@@ -7,7 +7,7 @@ import { GlobeIcon, Favicon, PanelMenu, menuItemFor } from './browser-pane.js'
 import { drawerMenuKeys } from './side-model.js'
 import { useEscape } from './overlay-hooks.js'
 import { BotSettingsForm } from './bot-settings.js'
-import { GroupSettingsForm, ROOM_MODES, roomSubtitle, shownMode } from './group-settings.js'
+import { GroupPermission, GroupSettingsForm, ROOM_MODES, roomSubtitle, shownMode } from './group-settings.js'
 import { ModelMenu, modelOf } from './model-menu.js'
 import { FolderMenu } from './folder-menu.js'
 import { MemoryRow } from './memory-panel.js'
@@ -36,13 +36,13 @@ const shortUrl = url => String(url ?? '').replace(/^https?:\/\//i, '').replace(/
 const EMPTY_TABS = { ids: [], active: null }
 
 // The Bot's permission preset, from the presets DeepSeek Harness offers.
-function PermissionRow({ bot, roster, actions, run }) {
+function PermissionRow({ bot, roster, actions, run, recovery = false }) {
   const catalog = roster.permissions
   if (!catalog?.options?.length) return null
   return h('div', { className: 'bt-drawer-permission' },
-    h('div', { className: 'bt-section-title' }, t('Permissions')),
+    recovery ? null : h('div', { className: 'bt-section-title' }, t('Permissions')),
     // A Bot without its own preset may run on another one set in DSH, so its first pick always applies.
-    h(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: bot.permission === undefined, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))
+    h(PermissionPicker, { catalog, saved: bot.permission ?? catalog.defaultPreset, repick: recovery || bot.permission === undefined, onPick: permission => run(actions.updateBot(bot.id, { permission })) }))
 }
 
 // The current part's turns, speed, cache hits and context, for a window without DSH's
@@ -178,10 +178,10 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   const owner = roster.byId[sessionId]
   const part = owner ? currentPart(owner) : sessionId
   const isMainBot = isMainOf(roster, owner?.id)
-  const [tab, setTab] = useState('details')
+  const tab = startTab === 'browser' && owner && !(roster.browser === true && actions.browserShow) ? 'browser' : 'details'
   const room = roster.roomsById[sessionId]
   // The info pane swaps its overview for the Bot or group settings view in place.
-  const [view, setView] = useState(startTab === 'settings' && (owner || room) ? 'settings' : 'overview')
+  const [view, setView] = useState((owner || room) && ['settings', 'permissions'].includes(startTab) ? startTab : 'overview')
   const [editing, setEditing] = useState(Boolean(startRenaming && (roster.byId[sessionId] || roster.roomsById[sessionId])))
   const [draftName, setDraftName] = useState(roster.byId[sessionId]?.name ?? (roster.roomsById[sessionId]?.named ? roster.roomsById[sessionId].name : ''))
   const [copied, setCopied] = useState(false)
@@ -190,7 +190,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   // The settings view comes in from the right and the overview back from the left; a
   // new tab clears from a blur. The first view arrives with the panel.
   const last = useRef({ view, tab, move: undefined })
-  if (last.current.view !== view) last.current = { view, tab, move: view === 'settings' ? 'in' : 'out' }
+  if (last.current.view !== view) last.current = { view, tab, move: view === 'overview' ? 'out' : 'in' }
   else if (last.current.tab !== tab) last.current = { view, tab, move: 'tab' }
   const move = last.current.move
   const side = move === 'tab' ? undefined : move
@@ -211,14 +211,22 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
     })
   }
   const errorLine = error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null
-  if ((bot || room) && view === 'settings') {
+  if ((bot || room) && view !== 'overview') {
+    const recovery = view === 'permissions'
+    const title = recovery ? 'Permissions' : bot ? 'Settings' : 'Group settings'
+    let body
+    if (recovery) body = bot
+      ? h(PermissionRow, { bot, roster, actions, run, recovery })
+      : h(GroupPermission, { room, catalog: roster.permissions, recovery, update: patch => run(actions.updateRoom(room.id, patch)) })
+    else body = bot
+      ? h(BotSettingsForm, { bot, roster, actions, run })
+      : h(GroupSettingsForm, { room, roster, actions, run, onDeleted: close })
     return [
       h('div', { key: 'head', className: 'bt-subhead', 'data-move': move },
         h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back to details'), onClick: () => setView('overview') }, h(ChevronLeftIcon)),
-        h('span', { className: 'bt-subhead-title' }, bot ? t('Settings') : t('Group settings')),
+        h('span', { className: 'bt-subhead-title' }, t(title)),
         hasStrip ? null : h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close details'), onClick: close }, h(CloseIcon))),
-      h('div', { key: 'set-body', className: 'bt-drawer-body bt-set-body', 'data-move': move }, errorLine,
-        bot ? h(BotSettingsForm, { bot, roster, actions, run }) : h(GroupSettingsForm, { room, roster, actions, run, onDeleted: close })),
+      h('div', { key: 'set-body', className: 'bt-drawer-body bt-set-body', 'data-move': move }, errorLine, body),
     ]
   }
   // The `···` button holds Browser, a new side chat, and DSH's right-column
@@ -249,8 +257,11 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
     if (room) await run(actions.updateRoom(room.id, { name: next }))
   }
   const subtitle = bot ? bot.role : roomSubtitle(room, roster)
-  // Tab sets: a 1:1 Bot has Details and Browser; a group has only Details, so no tab row.
-  const tabs = bot ? ['details', 'browser'] : ['details']
+  const tabs = bot && !(roster.browser === true && actions.browserShow) ? ['details', 'browser'] : ['details']
+  const openTab = key => {
+    if (key === 'browser' && globalThis.window?.dsBotApp?.browser && actions.openBrowser) actions.openBrowser(sessionId)
+    else actions.setDetailsTab(sessionId, key)
+  }
   return [h(Fragment, { key: 'top' }, top),
     h('div', { key: 'id', className: 'bt-drawer-id', 'data-move': side },
       bot ? h(BotAvatar, { bot, size: 64, state: botState(running, doing, roster.questions?.[part] !== undefined), main: isMainBot, badge: false, gaze: true, pokeable: true })
@@ -266,7 +277,7 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
       subtitle ? h('span', { className: 'bt-drawer-role' }, subtitle) : null),
     tabs.length > 1 ? h('div', { key: 'tabs', ref: glide.box, className: 'bt-tabs', role: 'tablist', 'data-move': side },
       h('span', { ref: glide.thumb, className: 'bt-thumb', 'aria-hidden': true }),
-      tabs.map(key => h('button', { key, type: 'button', role: 'tab', className: 'bt-tab', 'aria-selected': tab === key, onClick: () => setTab(key) }, t(TAB_LABELS[key])))) : null,
+      tabs.map(key => h('button', { key, type: 'button', role: 'tab', className: 'bt-tab', 'aria-selected': tab === key, onClick: () => openTab(key) }, t(TAB_LABELS[key])))) : null,
     h('div', { key: `body:${tab}`, className: 'bt-drawer-body', 'data-move': move },
       errorLine,
       room && tab === 'details' ? h(GroupOverview, { room, roster, actions, usage, useWork, openSettings: () => setView('settings') }) : null,

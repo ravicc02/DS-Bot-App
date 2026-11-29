@@ -74,8 +74,12 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: npm test
 
+  desktop-image:
+    uses: ./.github/workflows/desktop-image.yml
+
   app-package:
     name: Desktop app package (Windows)
+    needs: desktop-image
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -90,6 +94,10 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --no-fund --no-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsbot-cua-image
+          path: app/build/desktop-image
       - run: npm run dist
       - name: Check the packaged app
         run: node scripts/check-packed.mjs
