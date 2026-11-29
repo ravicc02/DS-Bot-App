@@ -3,11 +3,20 @@ import { test } from 'node:test'
 import { installComputer } from '../src/host/computer/index.js'
 import { scopeComputerImages } from '../src/host/computer/images.js'
 
+const FULL_ACCESS = 'danger-full-access'
+
 function fixture(requestComputer, { delegateSelect = false } = {}) {
   const listeners = new Map()
   const calls = []
   const approvals = []
   const approval = { request: request => { approvals.push(request); return approvals.respond(request) } }
+  const currentPresets = new Map()
+  const presetSpecs = new Map([
+    [FULL_ACCESS, { sandbox: FULL_ACCESS, approval: 'never' }],
+    ['workspace', { sandbox: 'workspace-write', approval: 'ask' }],
+    ['unattended', { sandbox: 'workspace-write', approval: 'never' }],
+  ])
+  approval.overrideOf = session => presetSpecs.get(currentPresets.get(session.id))?.approval
   let reset
   const rt = {
     ctx: {
@@ -15,6 +24,10 @@ function fixture(requestComputer, { delegateSelect = false } = {}) {
       effect() {},
       get: name => ({
         approval,
+        permissionPresets: {
+          defaultPreset: 'workspace', current: session => currentPresets.get(session.id) ?? 'custom',
+          resolve: preset => presetSpecs.get(preset),
+        },
         attachments: { saveImage: async image => ({ ...image, attachmentId: 'shot' }) },
       })[name],
       llm: { resolveModelInfo: async () => ({ inputModalities: ['image'] }) },
@@ -36,7 +49,7 @@ function fixture(requestComputer, { delegateSelect = false } = {}) {
   const session = { id: 'private', requestHeader: () => ({ config: { provider: 'test', model: 'vision' } }) }
   const observe = rt.teamTools.find(tool => tool.name === 'computer_observe')
   return {
-    rt, calls, approval, approvals, reset,
+    rt, calls, approval, approvals, currentPresets, presetSpecs, reset,
     select: token => rt.computerChannel('select', { subject: 'bot', token }),
     turn: (type, id = session.id) => listeners.get('session/event')({ ...session, id }, { type }),
     selectGroup: operator => rt.computerChannel('select', { subject: 'room', token: 'group', operator }),
@@ -92,40 +105,100 @@ test('computer approval explains why a request failed without retrying or touchi
   }
 })
 
+test('Full access uses an authorized desktop without a turn approval', async () => {
+  for (const token of ['local', 'private']) {
+    const test = fixture()
+    test.currentPresets.set('private', FULL_ACCESS)
+    test.approvals.respond = async () => assert.fail('Full access must not ask for approval')
+    test.turn('turn/start')
+    await assert.rejects(test.observe(), /control ended/u)
+    await test.select(token)
+    const { attachment } = await test.observe()
+    assert.equal(attachment.attachmentId, 'shot')
+    test.turn('turn/end')
+    await assert.rejects(test.observe(), /control ended/u)
+    assert.deepEqual(test.calls.map(call => call.op), ['select', 'action', 'release'])
+  }
+})
+
+test('a reconfigured Full access preset cannot bypass desktop approval', async () => {
+  const test = fixture()
+  test.currentPresets.set('private', FULL_ACCESS)
+  test.presetSpecs.set(FULL_ACCESS, { sandbox: 'read-only', approval: 'never' })
+  test.approvals.respond = async () => 'rejected'
+  await test.select('private')
+  test.turn('turn/start')
+  await assert.rejects(test.observe(), /blocks approval prompts/u)
+  assert.equal(test.approvals.length, 1)
+  assert.deepEqual(test.calls.map(call => call.op), ['select'])
+})
+
+test('changing permissions cancels a waiting Full access turn and the next turn must ask', async () => {
+  const waiting = Promise.withResolvers()
+  const test = fixture(async request => {
+    if (request.op !== 'action') return undefined
+    if (test.currentPresets.get('private') === FULL_ACCESS) {
+      waiting.resolve()
+      return { waiting: true }
+    }
+    return { mediaType: 'image/png', data: 'ZmFrZQ==', width: 1, height: 1 }
+  })
+  test.currentPresets.set('private', FULL_ACCESS)
+  await test.select('private')
+  test.turn('turn/start')
+  const rejected = assert.rejects(test.observe(), /control ended|aborted/u)
+  await waiting.promise
+  test.currentPresets.set('private', 'workspace')
+  test.turn('permission/preset')
+  await rejected
+  await assert.rejects(test.observe(), /control ended/u)
+  assert.deepEqual(test.calls.map(call => call.op), ['select', 'action', 'release'])
+  assert.equal(test.approvals.length, 0)
+  test.turn('turn/start')
+  await test.observe()
+  assert.equal(test.approvals.length, 1)
+})
+
 test('desktop approval status follows effective policies in private and hidden group sessions', async () => {
-  const { rt, approval, calls } = fixture()
+  const { rt, approval, calls, currentPresets } = fixture()
   const bots = new Map([
-    ['bot', { id: 'bot', permission: 'full' }],
-    ['one', { id: 'one', permission: 'full' }],
-    ['two', { id: 'two', permission: 'workspace' }],
+    ['bot', { id: 'bot', permission: FULL_ACCESS }],
+    ['one', { id: 'one', permission: 'workspace' }],
+    ['two', { id: 'two', permission: 'unattended' }],
     ['three', { id: 'three' }],
   ])
-  const room = { id: 'room', members: ['one', 'two', 'three'], sessions: { one: 'a' }, permission: 'full' }
+  const room = { id: 'room', members: ['one', 'two', 'three'], sessions: { one: 'a' }, permission: FULL_ACCESS }
   rt.botOf = id => bots.get(id)
   rt.roomOf = id => id === room.id ? room : undefined
   rt.groupOwners.set('a', { botId: 'one', roomId: 'room' })
-  const policies = new Map([['private', 'ask'], ['a', 'ask']])
+  const policies = new Map([['private', 'never'], ['a', 'never']])
   rt.resolveAgent = () => assert.fail('Reading approval status must not activate a session')
   rt.ctx.sessions = { get: id => id === 'private' ? { id } : undefined }
-  rt.ctx.sessionController = { inspect: async id => ({ events: [
-    { type: 'approval/policy', data: { policy: 'never' } },
-    { type: 'approval/policy', data: { policy: policies.get(id) } },
-  ] }) }
+  rt.ctx.sessionController = {
+    inspect: async id => ({ events: [
+      { type: 'approval/policy', data: { policy: 'ask' } },
+      { type: 'approval/policy', data: { policy: policies.get(id) } },
+    ] }),
+    projections: async ({ sessionId }) => ({ kind: 'sequenced', values: {
+      permissions: { currentValue: currentPresets.get(sessionId) },
+    } }),
+  }
   approval.overrideOf = session => policies.get(session.id)
-  approval.config = { policy: 'never' }
-  const get = rt.ctx.get
-  rt.ctx.get = name => name === 'permissionPresets'
-    ? { defaultPreset: 'workspace', resolve: preset => ({ approval: preset === 'full' ? 'never' : 'ask' }) }
-    : get(name)
+  currentPresets.set('private', FULL_ACCESS)
+  currentPresets.set('a', FULL_ACCESS)
   const status = subject => rt.computerChannel('approval-status', { subject })
   assert.deepEqual(await status('bot'), { blocked: [] })
-  assert.deepEqual(await status('room'), { blocked: ['two', 'three'] })
-  delete room.permission
   assert.deepEqual(await status('room'), { blocked: [] })
-  policies.set('a', 'never')
-  policies.delete('private')
+  delete room.permission
+  assert.deepEqual(await status('room'), { blocked: ['two'] })
+  currentPresets.set('private', 'custom')
+  currentPresets.set('a', 'unattended')
   assert.deepEqual(await status('bot'), { blocked: ['bot'] })
-  assert.deepEqual(await status('room'), { blocked: ['one'] })
+  assert.deepEqual(await status('room'), { blocked: ['one', 'two'] })
+  policies.set('private', 'ask')
+  policies.set('a', 'ask')
+  assert.deepEqual(await status('bot'), { blocked: [] })
+  assert.deepEqual(await status('room'), { blocked: ['two'] })
   assert.deepEqual(calls, [])
 })
 

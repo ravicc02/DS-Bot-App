@@ -8,6 +8,14 @@ import { HISTORY_TIMEOUT_MS } from '../constants.js'
 const unavailable = () => new Error('Computer control is unavailable on this host.')
 const ended = () => new Error('Computer control ended. Select a target again in the conversation.')
 const approvalPolicy = (approval, session) => (session && approval.overrideOf?.(session)) ?? approval.config?.policy ?? 'ask'
+const FULL_ACCESS = 'danger-full-access'
+const hasFullAccess = (presets, preset, policy) => {
+  if (preset !== FULL_ACCESS || policy !== 'never') return false
+  const spec = presets?.resolve(FULL_ACCESS)
+  return spec?.sandbox === FULL_ACCESS && spec.approval === 'never'
+}
+const sessionHasFullAccess = (presets, approval, session) =>
+  hasFullAccess(presets, presets?.current(session), approvalPolicy(approval, session))
 const field = type => ({ type, required: true })
 const button = { type: 'string', enum: ['left', 'right', 'middle'] }
 const specs = [
@@ -154,6 +162,10 @@ export function installComputer(rt, relay) {
   }
 
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'permission/preset' || event.type === 'sandbox/mode' || event.type === 'approval/policy') {
+      if (turns.get(session.id)?.fullAccess) finish(session.id)
+      return
+    }
     if (event.type !== 'turn/start' && event.type !== 'turn/end') return
     finish(session.id)
     privateTurns.delete(session.id)
@@ -194,23 +206,31 @@ export function installComputer(rt, relay) {
       if (scope.aborted) break
       const sessionId = room ? room.sessions?.[member.id] : rt.chatOf(member.id)
       let policy
+      let preset
       try {
         if (sessionId === undefined) {
-          const preset = room?.permission ?? member.permission ?? presets?.defaultPreset
+          preset = room?.permission ?? member.permission ?? presets?.defaultPreset
           policy = (preset && presets?.resolve(preset).approval) ?? approvalPolicy(approval)
         } else {
           if (conversationOf(sessionId) !== conversation) continue
           const session = ctx.sessions?.get(sessionId)
-          if (session) policy = approvalPolicy(approval, session)
-          else {
+          if (session) {
+            policy = approvalPolicy(approval, session)
+            if (policy === 'never') preset = presets?.current(session)
+          } else {
             const seen = await ctx.sessionController?.inspect?.(sessionId, scope)
             if (!seen || scope.aborted || conversationOf(sessionId) !== conversation) continue
             const lastPolicy = seen.events.findLast(event => event.type === 'approval/policy')
             policy = lastPolicy?.data.policy ?? approvalPolicy(approval)
+            if (policy === 'never' && presets) {
+              const projection = await ctx.sessionController?.projections?.({ sessionId }, scope)
+              if (scope.aborted || conversationOf(sessionId) !== conversation) continue
+              if (projection?.kind === 'sequenced') preset = projection.values.permissions?.currentValue
+            }
           }
         }
+        if (policy === 'never' && !hasFullAccess(presets, preset, policy)) blocked.push(member.id)
       } catch { continue }
-      if (policy === 'never') blocked.push(member.id)
     }
     return blocked
   }
@@ -265,15 +285,21 @@ export function installComputer(rt, relay) {
     name: 'computer_' + kind, description, parameters, output: browserOutput,
     async execute(args, exec) {
       if (exec.parent !== undefined || exec.rootCallId !== exec.callId) throw new Error('Call computer tools directly from the model.')
-      const session = exec.agent?.session?.id
+      const activeSession = exec.agent?.session
+      const session = activeSession?.id
       const turn = turns.get(session)
       const conversation = conversationOf(session)
       const grant = grants.get(conversation)
       const approval = ctx.get('approval')
       if (!grant || (grant.operator !== undefined && grant.operator !== botOf(session)) || !turn || turn.conversation !== conversation || !exec.signal || !approval?.request || rt.readOnly() !== undefined) throw ended()
+      const presets = ctx.get('permissionPresets')
       const current = () => {
         if (turns.get(session) !== turn || grants.get(conversation) !== grant || conversationOf(session) !== conversation
           || !grantMatches(grant) || exec.signal.aborted || grant.abort.signal.aborted || rt.readOnly() !== undefined) throw ended()
+        if (turn.fullAccess && !sessionHasFullAccess(presets, approval, activeSession)) {
+          finish(session)
+          throw new Error('The session permission changed. Start a new turn to use the selected computer.')
+        }
       }
       current()
       if (privateTurns.has(session) && grant.target !== 'private-desktop') throw ended()
@@ -286,30 +312,33 @@ export function installComputer(rt, relay) {
       if (!turn.claim) {
         if (turn.attempted) throw ended()
         turn.attempted = true
-        turn.authorizing = true
-        try {
-          const policy = approvalPolicy(approval, exec.agent.session)
-          const outcome = await approval.request({
-            agent: exec.agent, toolName: exec.name, callId: exec.callId,
-            reason: 'Allow this Bot to use the selected computer for this turn?',
-            displayReason: { en: 'Allow this Bot to use the selected computer for this turn?', zh: '允许此 Bot 在本回合操控已选电脑吗？' },
-            signal: AbortSignal.any([exec.signal, grant.abort.signal, turn.abort.signal]),
-          })
-          current()
-          if (outcome !== 'allowed-once') {
-            let message = 'No approval interface could answer this request. Open this conversation in DS Bot and start a new turn.'
-            if (outcome === 'cancelled') message = 'The computer approval was cancelled.'
-            if (outcome === 'rejected') {
-              message = policy === 'never'
-                ? 'This session blocks approval prompts. Ask the user to choose a permission preset that allows prompts in the Bot or group settings, then start a new turn.'
-                : 'Computer control was not approved for this turn.'
+        turn.fullAccess = sessionHasFullAccess(presets, approval, activeSession)
+        if (!turn.fullAccess) {
+          turn.authorizing = true
+          try {
+            const policy = approvalPolicy(approval, activeSession)
+            const outcome = await approval.request({
+              agent: exec.agent, toolName: exec.name, callId: exec.callId,
+              reason: 'Allow this Bot to use the selected computer for this turn?',
+              displayReason: { en: 'Allow this Bot to use the selected computer for this turn?', zh: '允许此 Bot 在本回合操控已选电脑吗？' },
+              signal: AbortSignal.any([exec.signal, grant.abort.signal, turn.abort.signal]),
+            })
+            current()
+            if (outcome !== 'allowed-once') {
+              let message = 'No approval interface could answer this request. Open this conversation in DS Bot and start a new turn.'
+              if (outcome === 'cancelled') message = 'The computer approval was cancelled.'
+              if (outcome === 'rejected') {
+                message = policy === 'never'
+                  ? 'This session blocks approval prompts. Ask the user to choose a permission preset that allows prompts in the Bot or group settings, then start a new turn.'
+                  : 'Computer control was not approved for this turn.'
+              }
+              turn.approvalFailure = new Error(message)
+              throw turn.approvalFailure
             }
-            turn.approvalFailure = new Error(message)
-            throw turn.approvalFailure
-          }
-          turn.grant = grant
-          turn.claim = { conversation, token: grant.token, owner: { session, turn: turn.id } }
-        } finally { turn.authorizing = false }
+          } finally { turn.authorizing = false }
+        }
+        turn.grant = grant
+        turn.claim = { conversation, token: grant.token, owner: { session, turn: turn.id } }
       }
       current()
       const request = { ...turn.claim, op: 'action', action: { ...args, kind } }
@@ -324,7 +353,7 @@ export function installComputer(rt, relay) {
           await sleep(600, undefined, { signal })
         }
       } catch (error) {
-        void call({ ...turn.claim, op: 'release' }).catch(() => {})
+        if (turns.get(session) === turn) void call({ ...turn.claim, op: 'release' }).catch(() => {})
         turn.observed = false
         throw error
       }
