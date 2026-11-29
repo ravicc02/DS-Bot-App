@@ -1,5 +1,6 @@
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { computerError } from './computer-error.js'
+import { desktopProgressPercent, runPrivateDesktopSetup } from './computer-setup.js'
 import { writeClipboard } from './dsh-primitives.js'
 import { CheckIcon, CloseIcon } from './icons.js'
 import { Segmented, useLinger } from './motion.js'
@@ -12,11 +13,13 @@ const installCommands = {
 }
 
 const OPERATION_PROGRESS = {
-  start: 'Checking desktop runtime…', prepare: 'Preparing the private desktop…',
+  install: 'Enabling WSL 2…', start: 'Checking desktop runtime…',
+  prepare: 'Preparing the private desktop…', rebuild: 'Preparing the private desktop…',
   create: 'Loading desktop…', desktop: 'Loading desktop…', restart: 'Loading desktop…',
 }
 
 const PHASES = {
+  'enabling-wsl': 'Enabling WSL 2…',
   'preparing-desktop': 'Preparing the private desktop…', 'restarting-desktop': 'Restarting the private desktop…',
   'checking-runtime': 'Checking desktop runtime…', 'initializing-runtime': 'Initializing the Podman machine…',
   'checking-cua-runtime-archive': 'Checking the bundled desktop runtime…', 'importing-cua-runtime': 'Importing the bundled desktop runtime…',
@@ -86,8 +89,9 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const botIds = JSON.stringify(bots.map(bot => bot.id).sort())
   const [busy, setBusy] = useState('')
   const [progress, setProgress] = useState(null)
-  const [elapsed, setElapsed] = useState(0)
   const operation = useRef(null)
+  const setupAbort = useRef(null)
+  const attemptedSetup = useRef(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [preview, setPreview] = useState(null)
@@ -109,45 +113,36 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
         setCpuCount(String(result.limits.cpus))
       }
     }, report)
-    void readStatus(bridge, botIds).then(result => {
-      if (active) applyStatus(result)
-    }, report)
     return () => { active = false }
-  }, [bridge, botIds])
+  }, [bridge])
 
   useEffect(() => {
-    if (!bridge?.settings || busy || (stage !== 'install' && stage !== 'start')) return undefined
+    if (!bridge?.settings || open === 'setup') return undefined
     let active = true
-    let timer
-    async function check() {
-      try {
-        const result = await readStatus(bridge, botIds)
-        if (!active) return
-        if (result.stage !== stage) {
-          applyStatus(result)
-          setError('')
-          return
-        }
-      } catch (failure) {
-        if (active) setError(computerError(failure))
-      }
-      if (active) timer = setTimeout(check, 2500)
-    }
-    timer = setTimeout(check, 2500)
-    return () => { active = false; clearTimeout(timer) }
-  }, [bridge, botIds, busy, stage])
+    void readStatus(bridge, botIds).then(result => {
+      if (active && !operation.current) applyStatus(result)
+    }, failure => { if (active && !operation.current) setError(computerError(failure)) })
+    return () => { active = false }
+  }, [bridge, botIds, open])
 
   useEffect(() => bridge?.onProgress?.(value => {
-    if (value.id === operation.current && Object.hasOwn(PHASES, value.phase)) setProgress(value)
+    const current = operation.current
+    if (value.id !== current?.id || setupAbort.current?.signal.aborted || !Object.hasOwn(PHASES, value.phase)) return
+    const { op } = current
+    setProgress(previous => ({ phase: value.phase, percent: desktopProgressPercent(op, value.phase, value.detail, previous?.percent) }))
   }), [bridge])
 
-  const awaitingConfirmation = (busy === 'prepare' || busy === 'restart') && !progress
+  useEffect(() => () => {
+    setupAbort.current?.abort()
+    attemptedSetup.current = false
+  }, [])
+
   useEffect(() => {
-    if (!busy || awaitingConfirmation) return undefined
-    const started = performance.now()
-    const timer = setInterval(() => setElapsed(Math.floor((performance.now() - started) / 1000)), 1000)
-    return () => clearInterval(timer)
-  }, [busy, awaitingConfirmation])
+    if (!bridge?.settings || open !== 'setup' || busy || attemptedSetup.current) return
+    startSetup()
+  }, [bridge, open, busy, botIds])
+
+  const awaitingConfirmation = (busy === 'rebuild' || busy === 'restart') && !progress
 
   useEffect(() => {
     if (!setupFrame || !bridge?.settings) return undefined
@@ -164,11 +159,7 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   if (!bridge?.settings) return null
   async function run(op, action, success) {
     if (operation.current) return
-    const id = globalThis.crypto.randomUUID()
-    operation.current = id
-    setBusy(op)
-    setProgress(null)
-    setElapsed(0)
+    const id = showOperation(op)
     setError('')
     setNotice('')
     setPreview(null)
@@ -180,6 +171,13 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
       operation.current = null
       setBusy('')
     }
+  }
+  function showOperation(op) {
+    const id = globalThis.crypto.randomUUID()
+    operation.current = { id, op }
+    setBusy(op)
+    setProgress(null)
+    return id
   }
   const button = (label, action, disabled = !!busy) => h('button', { className: 'bt-soft bt-soft-sm', type: 'button', disabled, onClick: action }, t(label))
   function applyStatus(result) {
@@ -216,8 +214,6 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const podman = settings?.runtime === 'podman'
   const bundled = settings?.runtime === 'cua-wsl'
   const installCommand = installCommands[settings?.runtime]
-  const trackStartup = bundled || podman
-  const startRuntime = () => void run('start', async id => { await bridge.settings('start', null, id); return recheck() })
   const perBot = settings?.privateMode === 'per-bot'
   const pooled = settings?.privateMode === 'pool'
   const startupBot = perBot ? (bots.find(bot => bot.id === checkBot) ?? bots[0]) : undefined
@@ -226,7 +222,6 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const instanceOperator = instance => instance.seat ? `pool-seat-${instance.seat}` : instance.botId ?? null
   const setupOperator = startupSeat ? `pool-seat-${startupSeat}` : startupBot?.id ?? null
   const setupLabel = startupSeat ? seatLabel(startupSeat) : startupBot?.name ?? t('Private desktop')
-  const matchesSetup = instance => setupOperator === null ? instance.scope === null : instanceOperator(instance) === setupOperator
   function copyInstallCommand() {
     void run('copy', async () => {
       if (!await writeClipboard(installCommand)) throw new Error('Could not copy. Select the text below and copy it.')
@@ -235,7 +230,7 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   }
   function prepare(rebuild) {
     setSetupFrame(null)
-    void run('prepare', async id => {
+    void run(rebuild ? 'rebuild' : 'prepare', async id => {
       if (!await bridge.setup(rebuild, id)) return false
       await recheck()
       return true
@@ -265,13 +260,57 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
       return true
     }, 'The private desktop is running.')
   }
-  function createDesktop() {
-    void run('create', async id => {
-      const desktop = await bridge.settings('start-instance', setupOperator, id)
-      if (!desktop) return false
-      setSetupFrame({ id: desktop.id, image: desktop.image, label: setupLabel })
-      return true
+  function startSetup() {
+    if (operation.current) return
+    attemptedSetup.current = true
+    const controller = new AbortController()
+    setupAbort.current = controller
+    const { signal } = controller
+    void run('check', async () => {
+      try {
+        const config = await bridge.settings('read')
+        signal.throwIfAborted()
+        setSettings(config)
+        await runPrivateDesktopSetup({
+          signal,
+          readStage: async () => {
+            const result = await readStatus(bridge, botIds)
+            signal.throwIfAborted()
+            applyStatus(result)
+            if (result.inventoryError) throw new Error(result.inventoryError)
+            return result.stage
+          },
+          tasks: {
+            install: async () => {
+              if (config.runtime !== 'cua-wsl') return false
+              return bridge.settings('enable-wsl', null, showOperation('install'))
+            },
+            start: () => bridge.settings('start', null, showOperation('start')),
+            prepare: () => bridge.setup(false, showOperation('prepare')),
+            rebuild: () => bridge.setup(true, showOperation('rebuild')),
+            prepared: async () => {
+              const bot = config.privateMode === 'per-bot' ? (bots.find(entry => entry.id === checkBot) ?? bots[0]) : undefined
+              const seat = config.privateMode === 'pool' ? Math.max(1, Math.min(Number(checkBot) || 1, config.maxInstances)) : undefined
+              if (config.privateMode === 'per-bot' && !bot) return false
+              const operator = seat ? `pool-seat-${seat}` : bot?.id ?? null
+              const desktop = await bridge.settings('start-instance', operator, showOperation('create'))
+              signal.throwIfAborted()
+              if (desktop) setSetupFrame({ id: desktop.id, image: desktop.image, label: seat ? seatLabel(seat) : bot?.name ?? t('Private desktop') })
+              return Boolean(desktop)
+            },
+          },
+        })
+      } catch (failure) {
+        if (!signal.aborted) throw failure
+      } finally {
+        if (setupAbort.current === controller) setupAbort.current = null
+      }
     })
+  }
+  function closeSetup() {
+    setupAbort.current?.abort()
+    attemptedSetup.current = false
+    setOpen(null)
   }
   function selectStartupDesktop() {
     if (pooled) return h('select', {
@@ -310,47 +349,41 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   const minutes = Number(idle)
   const invalid = idle === '' || !Number.isSafeInteger(minutes) || minutes < 0 || minutes > 1440
 
-  const setupInstance = instances?.find(matchesSetup)
   const setupReady = prepared && Boolean(setupFrame)
   const progressView = fallback => {
     if (awaitingConfirmation) return h('div', { className: 'bt-computer-progress' },
       h('div', { role: 'status' }, t('Waiting for confirmation…')))
     const label = t(PHASES[progress?.phase] ?? fallback)
-    const { step, total } = progress?.detail ?? {}
+    const percent = progress?.percent ?? 0
     return h('div', { className: 'bt-computer-progress' },
-      h('div', { role: 'status' }, label, step && total ? (['checking-cua-runtime-archive', 'checking-image-archive', 'importing-image'].includes(progress?.phase) ? ` ${step}%` : ` ${step}/${total}`) : ''),
-      h('time', null, `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`),
-      h('progress', { 'aria-label': label, ...(step && total ? { value: step, max: total } : {}) }))
+      h('div', { role: 'status' }, label),
+      h('span', { className: 'bt-computer-percent' }, `${percent}%`),
+      h('progress', { 'aria-label': label, value: percent, max: 100 }))
   }
   const canManage = prepared && Boolean(instances?.length)
   const steps = [
     { label: bundled ? 'Enable WSL 2' : 'Install the desktop runtime', done: runtimeInstalled,
-      action: stage === 'install' && settings ? button(bundled ? 'WSL 2 setup guide' : podman ? 'Podman installation guide' : 'Docker Desktop installation guide',
-        () => void run('install', () => bridge.settings('install'))) : null,
-      hint: stage === 'install' && settings ? (bundled ? 'Enable WSL 2, restart your computer, then check again.' : podman ? 'Install Podman Desktop with the WSL 2 backend, then return here.'
-        : 'Install Docker Desktop with the WSL 2 backend, then return here.') : undefined },
+      action: stage === 'install' && settings && !busy ? button(bundled ? 'WSL 2 setup guide' : podman ? 'Podman installation guide' : 'Docker Desktop installation guide',
+        () => void run('guide', () => bridge.settings('install'))) : null,
+      hint: stage === 'install' && settings && !busy ? (bundled ? 'Enable WSL 2, restart your computer, then check again.' : podman ? 'Install Podman Desktop with the WSL 2 backend, then return here.'
+        : 'Install Docker Desktop with the WSL 2 backend, then return here.') : undefined,
+      extra: busy === 'install' ? progressView(OPERATION_PROGRESS.install) : null },
     { label: 'Start the desktop runtime', done: runtimeRunning,
-      action: stage === 'start' && settings ? button(bundled ? 'Start desktop runtime' : podman ? 'Start Podman machine' : 'Open Docker Desktop', startRuntime) : null,
-      hint: stage === 'start' && settings ? (trackStartup ? (bundled ? 'The first start imports the bundled desktop runtime.' : 'The first start may download the WSL 2 environment.')
-        : 'Finish Docker Desktop setup and wait for the Linux engine.') : undefined,
-      extra: busy === 'start' && trackStartup ? progressView('Checking desktop runtime…') : null },
+      hint: stage === 'start' && settings?.runtime === 'docker' && !busy ? 'Finish Docker Desktop setup and wait for the Linux engine.' : undefined,
+      extra: busy === 'start' ? progressView(OPERATION_PROGRESS.start) : null },
     { label: 'Desktop preparation', done: prepared,
-      action: runtimeRunning && !prepared && busy !== 'prepare'
-        ? button(stage === 'rebuild' ? 'Rebuild desktop' : 'Prepare desktop', () => prepare(stage === 'rebuild')) : null,
-      hint: stage === 'prepare' && busy !== 'prepare' ? 'The first setup may take several minutes.' : undefined,
-      extra: busy === 'prepare' ? progressView('Preparing the private desktop…') : null },
+      extra: busy === 'prepare' || busy === 'rebuild' ? progressView(OPERATION_PROGRESS.prepare) : null },
     { label: 'Start the private desktop', done: setupReady,
       hint: prepared && perBot && !startupBot ? 'Add a Bot to check its private desktop.' : undefined,
-      action: prepared && !setupReady && busy !== 'create' ? h(Fragment, null, selectStartupDesktop(),
-        button(setupInstance?.id ? 'Start desktop' : 'Create desktop', createDesktop, !!busy || (perBot && !startupBot))) : null,
+      action: prepared && !setupReady && !busy ? selectStartupDesktop() : null,
       extra: busy === 'create' ? progressView(OPERATION_PROGRESS.create) : setupReady ? previewImage(setupFrame) : null },
   ]
-  const progressOutsideSteps = busy && (busy !== 'start' || trackStartup) ? OPERATION_PROGRESS[busy] : undefined
-  const progressInSteps = shown === 'setup' && progressOutsideSteps && ['start', 'prepare', 'create'].includes(busy)
+  const progressOutsideSteps = OPERATION_PROGRESS[busy]
+  const progressInSteps = shown === 'setup' && ['install', 'start', 'prepare', 'rebuild', 'create'].includes(busy)
   const problem = error || (!busy && inventoryError)
   const feedback = (busy && !progressInSteps) || notice || problem ? h('div', { className: 'bt-computer-feedback' },
     progressInSteps ? null : progressOutsideSteps ? progressView(progressOutsideSteps)
-      : busy || notice ? h('span', { className: 'bt-muted', role: 'status' }, t(busy ? 'Working…' : notice)) : null,
+      : busy || notice ? h('span', { className: 'bt-muted', role: 'status' }, t(busy === 'check' && setupAbort.current ? 'Checking private desktop setup…' : busy ? 'Working…' : notice)) : null,
     problem ? h('p', { className: 'bt-error', role: 'alert' }, problem) : null) : null
 
   const management = h(Section, { title: t('Private desktop'), className: 'bt-computer-setup-details' },
@@ -422,11 +455,11 @@ export function ComputerSettings({ Section, Row, bots, privateSetup = false, onC
   return h(Section, { title: t('Private desktop'), className: 'bt-computer-settings' },
     h(Row, { label: stage === null ? '\u2014' : t(canManage ? 'Ready' : 'Not set up') },
       h('button', { ref: setupButton, type: 'button', className: 'bt-soft bt-soft-sm',
-        onClick: () => { setDetails(false); setSetupFrame(null); setOpen(canManage ? 'manage' : 'setup'); if (!busy) void run('check', recheck) },
+        onClick: () => { setDetails(false); setSetupFrame(null); setOpen(canManage ? 'manage' : 'setup') },
       }, t(canManage ? 'Manage' : 'Set up'))),
     shown ? h(SetupDialog, {
-      close: () => setOpen(null), trigger: setupButton, leaving, steps, managing: shown === 'manage', details, toggleDetails: () => setDetails(value => !value),
-      check: () => void run('check', recheck), busy: !!busy, feedback, continueSetup: (shown === 'manage' ? canManage : setupReady) ? onContinue : undefined,
+      close: closeSetup, trigger: setupButton, leaving, steps, managing: shown === 'manage', details, toggleDetails: () => setDetails(value => !value),
+      check: shown === 'setup' ? startSetup : () => void run('check', recheck), busy: !!busy, feedback, continueSetup: (shown === 'manage' ? canManage : setupReady) ? onContinue : undefined,
     }, management) : feedback)
 }
 

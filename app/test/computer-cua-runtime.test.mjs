@@ -267,3 +267,44 @@ for (const engineLaunchFailures of [1, 2]) {
     assert.equal(files.get(provisioned), setupVersion)
   })
 }
+
+function wslSetupFixture({ installed = false, installationError, versionReadyAfterInstall = true } = {}) {
+  const reports = []
+  let installs = 0
+  const runtime = cuaRuntime(bundle, home, {
+    fileStat: async () => ({ isFile: () => true }),
+    run: async (file, args) => {
+      if (win32.basename(file) === 'wsl.exe') {
+        assert.deepEqual(args, ['--version'])
+        if (!installed) throw Object.assign(fsError(1), { stderr: 'Error code: Wsl/WSL_E_WSL_NOT_INSTALLED' })
+      } else {
+        assert.equal(win32.basename(file), 'powershell.exe')
+        assert.match(args.at(-1), /--install','--no-distribution.*-Verb RunAs/u)
+        installs++
+        if (installationError) throw fsError(installationError)
+        installed = versionReadyAfterInstall
+      }
+      return { stdout: '' }
+    },
+  })
+  return { installed: () => runtime.installed(), enable: () => runtime.enableWsl(phase => reports.push(phase)), installs: () => installs, reports }
+}
+
+test('missing WSL is detected and installed once with Windows authorization', async () => {
+  const ready = wslSetupFixture({ installed: true })
+  await ready.enable()
+  assert.equal(ready.installs(), 0)
+
+  const missing = wslSetupFixture()
+  assert.equal(await missing.installed(), false)
+  await Promise.all([missing.enable(), missing.enable()])
+  assert.equal(await missing.installed(), true)
+  assert.equal(missing.installs(), 1)
+  assert.deepEqual(missing.reports, ['enabling-wsl'])
+})
+
+test('WSL installation reports cancellation and a required restart', async () => {
+  await assert.rejects(wslSetupFixture({ installationError: 1223 }).enable(), /authorization was cancelled/u)
+  await assert.rejects(wslSetupFixture({ installationError: 3010 }).enable(), /restart this PC/u)
+  await assert.rejects(wslSetupFixture({ versionReadyAfterInstall: false }).enable(), /restart this PC/u)
+})

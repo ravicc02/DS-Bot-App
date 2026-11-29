@@ -169,14 +169,21 @@ export function desktopRuntime(name, { run, locatePodman = findPodman, pause = s
       return id
     },
     async start(open, progress = () => {}) {
-      if (!podman) {
-        const installation = await findDockerDesktop()
-        if (!installation || await open(installation.desktop)) throw new Error('Could not open Docker Desktop. Check its installation.')
-        return
-      }
       if (starting) return starting
       starting = (async () => {
         progress('checking-runtime')
+        if (!podman) {
+          const installation = await findDockerDesktop()
+          if (!installation || await open(installation.desktop)) throw new Error('Could not open Docker Desktop. Check its installation.')
+          progress('waiting-runtime')
+          const deadline = Date.now() + 2 * 60_000
+          while (Date.now() < deadline) {
+            const ready = await this.verify().catch(error => { if (error.code !== 'CUA_RUNTIME_STOPPED') throw error })
+            if (ready) return
+            await pause(1500)
+          }
+          throw stopped(name)
+        }
         const binary = await find()
         if (!binary) throw stopped(name)
         const current = await machine(binary)

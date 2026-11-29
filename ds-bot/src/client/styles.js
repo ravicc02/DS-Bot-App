@@ -531,7 +531,7 @@ html[data-windows-titlebar]:not([data-fullscreen]) :is(.bt-pane,.bt-panel)::befo
 .bt-computer-feedback{padding:0 4px;overflow-wrap:anywhere}
 .bt-computer-feedback p{margin:0}
 .bt-computer-progress{display:grid;grid-template-columns:1fr auto;gap:4px 12px;color:var(--bt-muted);font-size:12px;width:100%;max-width:460px}
-.bt-computer-progress time{font-variant-numeric:tabular-nums}
+.bt-computer-percent{font-variant-numeric:tabular-nums}
 .bt-computer-progress progress{grid-column:1/-1;width:100%;height:5px;accent-color:var(--bt-accent)}
 @media (prefers-reduced-motion:reduce){.bt-computer-setup[open],.bt-computer-setup::backdrop{animation:none}}
 .bt-empty{text-align:center;color:var(--bt-ink-3);font-size:13px;line-height:18px;padding:8px 12px}

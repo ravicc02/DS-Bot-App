@@ -58,6 +58,19 @@ export function runWithoutInput(file, args, { env, windowsHide, timeout, maxBuff
 const system32 = win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
 const wsl = win32.join(system32, 'wsl.exe')
 const registry = win32.join(system32, 'reg.exe')
+const powershell = win32.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+const enableWslScript = String.raw`
+$ErrorActionPreference = 'Stop'
+try {
+  $wsl = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
+  $installer = Start-Process -FilePath $wsl -ArgumentList '--install','--no-distribution' -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+  exit $installer.ExitCode
+} catch {
+  for ($cause = $_.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+    if ($cause.NativeErrorCode -eq 1223) { exit 1223 }
+  }
+  exit 1
+}`
 const registrations = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'
 export const cuaBootstrapTimeout = 5 * 60_000
 export const cuaImageVerificationTimeout = 60_000
@@ -133,9 +146,11 @@ export function cuaRuntime(bundle, home, {
   Object.assign(env, { CUA_HOME: home, CUA_RUNTIME_LINUX: 'builtin', CUA_RUNTIME_WINDOWS_BACKEND: 'wsl', CUA_TELEMETRY: '0', WSL_UTF8: '1' })
   const options = { env, windowsHide: true, timeout: 15_000, maxBuffer: 1024 * 1024 }
   let starting
+  let enabling
 
   async function wslReady() {
     return run(wsl, ['--version'], options).then(() => true, error => {
+      if (/\/(?:WSL_E_WSL_NOT_INSTALLED|WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED|WSL_E_VIRTUAL_MACHINE_PLATFORM_REQUIRED)$/iu.test(wslFailure(error) ?? '')) return false
       if (error.killed || isWslFailure(error)) throw unavailable(error, 'wsl-version')
       return false
     })
@@ -330,6 +345,23 @@ export function cuaRuntime(bundle, home, {
     name: 'cua-wsl', distro, env, command, verify, seccompPath, noSwapParent: cuaCgroup,
     connect: async () => ({ binary: wsl, prefix: dockerArgs }),
     async installed() { await runtimeFile(); return wslReady() },
+    async enableWsl(report = () => {}) {
+      if (enabling) return enabling
+      enabling = (async () => {
+        if (await this.installed()) return
+        report('enabling-wsl')
+        await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', enableWslScript], {
+          ...options, timeout: 15 * 60_000,
+        }).catch(cause => {
+          if (cause.code === 3010 || cause.code === 1641) throw needsWsl()
+          if (cause.code === 1223) throw new Error('Windows authorization was cancelled. Retry to enable WSL 2.', { cause })
+          if (cause.killed) throw new Error('Enabling WSL 2 timed out. Check Windows before trying again.', { cause })
+          throw new Error('Could not enable WSL 2. Check Windows and try again.', { cause })
+        })
+        if (!await wslReady()) throw needsWsl()
+      })()
+      try { await enabling } finally { enabling = undefined }
+    },
     async start(_open, report = () => {}) {
       if (starting) return starting
       starting = (async () => {

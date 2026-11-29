@@ -270,17 +270,18 @@ async function start() {
     ipcMain.handle('ds-bot:computer-setup', async (event, rebuild, id) => {
       assertComputerWindow(event)
       if (typeof rebuild !== 'boolean') throw new Error('Unknown computer operation.')
-      const zh = app.getLocale().startsWith('zh')
-      const { response } = await dialog.showMessageBox(mainWindow, {
-        type: 'question', title: 'DS Bot App', noLink: true, defaultId: 0, cancelId: 0,
-        buttons: zh ? ['取消', rebuild ? '重建' : '准备'] : ['Cancel', rebuild ? 'Rebuild' : 'Prepare'],
-        message: zh ? (rebuild ? '重建私有桌面？' : '准备私有桌面？')
-          : (rebuild ? 'Rebuild the private desktop?' : 'Prepare the private desktop?'),
-        detail: zh ? (rebuild ? '这会停止此应用管理的私有桌面并替换容器。工作区和 Chromium 配置会保留。' : '桌面运行环境可能需要下载镜像和软件包。')
-          : (rebuild ? 'This stops the private desktops managed by this app and replaces their containers. Workspaces and Chromium profiles are kept.' : 'The desktop runtime may need to download the image and software packages.'),
-      })
-      if (response !== 1) return false
-      assertComputerWindow(event)
+      if (rebuild) {
+        const zh = app.getLocale().startsWith('zh')
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: 'question', title: 'DS Bot App', noLink: true, defaultId: 0, cancelId: 0,
+          buttons: zh ? ['取消', '重建'] : ['Cancel', 'Rebuild'],
+          message: zh ? '重建私有桌面？' : 'Rebuild the private desktop?',
+          detail: zh ? '这会停止此应用管理的私有桌面并替换容器。工作区和 Chromium 配置会保留。'
+            : 'This stops the private desktops managed by this app and replaces their containers. Workspaces and Chromium profiles are kept.',
+        })
+        if (response !== 1) return false
+        assertComputerWindow(event)
+      }
       const report = progressTo(event, id)
       report('preparing-desktop')
       await computer.setup(rebuild, report)
@@ -370,6 +371,10 @@ async function start() {
         const report = progressTo(event, id)
         if (restart) report('restarting-desktop')
         return computer.startPrivateInstance(value ?? undefined, restart, report)
+      }
+      if (op === 'enable-wsl' && runtime.enableWsl) {
+        await runtime.enableWsl(progressTo(event, id))
+        return true
       }
       if (op === 'install') {
         const guides = {

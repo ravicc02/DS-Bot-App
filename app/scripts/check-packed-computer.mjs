@@ -503,84 +503,68 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
     await evaluate("document.querySelector('.bt-account').click()")
     await click('.bt-account-menu [role=menuitem]', 'Bot settings', 'Bot 设置')
     await click('.bt-settings-item', 'Computer and browser', '电脑与浏览器')
+    const imageRecord = join(work, 'shell', 'computer-image.json')
+    if (legacyDockerImage) assert.equal(JSON.parse(readFileSync(imageRecord, 'utf8')).id, legacyDockerImage)
+    else assert.equal(existsSync(imageRecord), false, 'Use a fresh app profile for setup.')
+    const setupStage = await evaluate("window.dsBotApp.computer.settings('readiness')")
+    if (legacyDockerImage) assert.equal(setupStage, 'prepare')
+    const freshMachine = process.env.DS_BOT_PACKED_FRESH_MACHINE === '1'
+    if (freshMachine) assert.equal(setupStage, 'start', 'Start this test with no private desktop runtime for the test profile.')
+    const checkConfirmation = async progress => {
+      await until(`/Waiting for confirmation|等待确认/.test(${progress}?.textContent ?? '')`, 'waiting for desktop confirmation')
+      assert.equal(await evaluate(`Boolean(${progress}?.querySelector('progress, time'))`), false)
+    }
+    await evaluate(`(() => {
+      window.setupProgressSamples = [];
+      const observer = new MutationObserver(() => {
+        const steps = document.querySelector('.bt-computer-steps');
+        const step = steps?.querySelector('[data-current]');
+        const progress = step?.querySelector('progress');
+        if (!progress) return;
+        const badge = step.querySelector('.bt-computer-percent');
+        const sample = [Array.from(steps.children).indexOf(step) + 1, progress.value,
+          progress.max, badge?.textContent, !!step.querySelector('time')];
+        if (JSON.stringify(sample) !== JSON.stringify(window.setupProgressSamples.at(-1))) window.setupProgressSamples.push(sample);
+      });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+      window.stopSetupProgress = () => observer.disconnect();
+    })()`)
     await click(settings, 'Set up', '设置')
     await until("document.querySelector('.bt-computer-setup')?.open === true", 'the private desktop setup dialog')
     assert.equal(await evaluate("document.querySelectorAll('.bt-computer-steps li').length"), 4)
     assert.equal(await evaluate("document.querySelector('.bt-computer-setup-details') === null"), true)
-    const imageRecord = join(work, 'shell', 'computer-image.json')
-    if (legacyDockerImage) assert.equal(JSON.parse(readFileSync(imageRecord, 'utf8')).id, legacyDockerImage)
-    else assert.equal(existsSync(imageRecord), false, 'Use a fresh app profile for setup.')
-    await click(settings, 'Refresh status', '重新检测')
-    await until("document.querySelector('.bt-computer-setup footer button:last-child')?.disabled === false", 'setup status refreshed')
-    const setupStage = await evaluate("window.dsBotApp.computer.settings('readiness')")
-    console.log(`check-packed: ${legacyDockerImage ? 'legacy Docker' : 'fresh'} setup opened at stage ${setupStage}`)
-    if (legacyDockerImage) assert.equal(setupStage, 'prepare')
-    const freshMachine = process.env.DS_BOT_PACKED_FRESH_MACHINE === '1'
-    if (freshMachine) assert.equal(setupStage, 'start', 'Start this test with no private desktop runtime for the test profile.')
-    const setupProgress = step => `document.querySelector('.bt-computer-steps li:nth-child(${step}) .bt-computer-progress')`
-    const checkConfirmation = async progress => {
-      await until(`/Waiting for confirmation|等待确认/.test(${progress}?.textContent ?? '')`, 'waiting for desktop confirmation')
-      await sleep(1200)
-      assert.equal(await evaluate(`Boolean(${progress}?.querySelector('progress, time'))`), false)
-    }
-    const checkProgress = async (step, screenshot, mustAdvance = false) => {
-      const progress = setupProgress(step)
-      await until(`${progress}?.querySelector('progress') && /[0-9]+:[0-9]{2}/.test(${progress}.querySelector('time')?.textContent ?? '')`,
-        `setup progress for step ${step}`)
-      if (mustAdvance) {
-        const initial = await evaluate(`${progress}?.querySelector('time')?.textContent`)
-        await until(`${progress}?.querySelector('time') && ${progress}.querySelector('time').textContent !== ${JSON.stringify(initial)}`,
-          `the timer advancing for step ${step}`, 6_000)
+    const setupAlert = `document.querySelector('.bt-computer-setup [role="alert"]')?.textContent?.trim()`
+    const seenScreenshots = new Set()
+    const screenshots = [null, null, process.env.DS_BOT_PACKED_RUNTIME_PROGRESS_SCREENSHOT,
+      process.env.DS_BOT_PACKED_PREPARE_PROGRESS_SCREENSHOT, process.env.DS_BOT_PACKED_CREATE_PROGRESS_SCREENSHOT]
+    const deadline = Date.now() + cuaBootstrapTimeout + 16 * 60_000
+    while (Date.now() < deadline && !await evaluate(settingsFrame)) {
+      const failure = await evaluate(setupAlert)
+      assert.ok(!failure, failure)
+      const step = await evaluate("window.setupProgressSamples.at(-1)?.[0]")
+      if (screenshots[step] && !seenScreenshots.has(step)) {
+        seenScreenshots.add(step)
+        await capture(screenshots[step])
       }
-      await capture(screenshot)
+      await sleep(250)
     }
-    if (setupStage === 'start') {
-      await click(settings, ...(legacyDockerImage ? ['Open Docker Desktop', '打开 Docker Desktop'] : ['Start desktop runtime', '启动桌面环境']))
-      if (freshMachine) {
-        await until(`/Checking the bundled desktop runtime|Importing the bundled desktop runtime|Starting the desktop service|正在校验应用附带的桌面运行环境|正在导入桌面运行环境|正在启动桌面服务/.test(${setupProgress(2)}?.textContent ?? '')`,
-          'fresh managed desktop initialization', 20_000)
-      }
-      await checkProgress(2, process.env.DS_BOT_PACKED_RUNTIME_PROGRESS_SCREENSHOT)
-      const prepareButton = byText(settings, ['Prepare desktop', '准备桌面'])
-      const setupAlert = `document.querySelector('.bt-computer-settings [role="alert"]')?.innerText`
-      const runtimeWait = legacyDockerImage ? 16 * 60_000 : cuaBootstrapTimeout + 3 * 60_000
-      await until(`${prepareButton}?.disabled === false || Boolean(${setupAlert})`, 'desktop runtime started', runtimeWait)
-      assert.equal(await evaluate(`${prepareButton}?.disabled`), false, await evaluate(setupAlert))
-      console.log('check-packed: the setup guide started the desktop runtime')
+    assert.ok(await evaluate(settingsFrame), await evaluate(setupAlert) ?? 'Automatic setup did not render a first frame.')
+    await evaluate('window.stopSetupProgress()')
+    const samples = await evaluate('window.setupProgressSamples')
+    const steps = [...new Set(samples.map(([step]) => step))]
+    assert.deepEqual(steps, setupStage === 'start' ? [2, 3, 4] : [3, 4])
+    const previous = new Map()
+    for (const [step, value, max, badge, hasTimer] of samples) {
+      assert.equal(max, 100)
+      assert.equal(badge, String(value) + '%')
+      assert.equal(hasTimer, false)
+      assert.ok(value >= (previous.get(step) ?? 0) && value < 100)
+      previous.set(step, value)
     }
-    await click(settings, 'Prepare desktop', '准备桌面')
-    await checkConfirmation(setupProgress(3))
-    await nativeButton(python, pid, ['Cancel', '取消'])
-    await until(`!${setupProgress(3)}`, 'preparation cancellation clears progress')
-    assert.equal(existsSync(imageRecord), Boolean(legacyDockerImage))
-    await click(settings, 'Prepare desktop', '准备桌面')
-    await checkConfirmation(setupProgress(3))
-    await nativeButton(python, pid, ['Prepare', '准备'])
-    await checkProgress(3, process.env.DS_BOT_PACKED_PREPARE_PROGRESS_SCREENSHOT)
-    const preparedButton = byText(settings, ['Create desktop', '创建桌面'])
-    const setupEnd = Date.now() + 16 * 60_000
-    let setupState
-    let prepared = false
-    while (Date.now() < setupEnd) {
-      setupState = await evaluate(`({
-        ready: !!(${preparedButton} && !${preparedButton}.disabled),
-        error: document.querySelector('.bt-computer-settings [role="alert"]')?.innerText,
-      })`)
-      if (setupState.error) throw new Error(setupState.error)
-      if (setupState.ready && existsSync(imageRecord)) {
-        const image = JSON.parse(readFileSync(imageRecord, 'utf8'))
-        assert.match(image.id, /^sha256:[a-f0-9]{64}$/u)
-        if (legacyDockerImage) {
-          assert.equal(image.runtime, 'docker')
-          assert.notEqual(image.id, legacyDockerImage)
-        }
-        prepared = true
-        break
-      }
-      await sleep(1000)
-    }
-    assert.ok(prepared, `The desktop preparation did not finish: ${JSON.stringify(setupState)}`)
-    console.log('check-packed: private desktop image prepared')
+    assert.equal(await evaluate("document.querySelectorAll('.bt-computer-steps li[data-done]').length"), 4)
+    const image = JSON.parse(readFileSync(imageRecord, 'utf8'))
+    assert.match(image.id, /^sha256:[a-f0-9]{64}$/u)
+    if (legacyDockerImage) assert.notEqual(image.id, legacyDockerImage)
     const waitView = (expression, label) => until(expression, label, 45_000)
     const { runtime = 'docker' } = JSON.parse(readFileSync(imageRecord, 'utf8'))
     assert.equal(runtime, legacyDockerImage ? 'docker' : 'cua-wsl')
@@ -602,16 +586,9 @@ export async function checkComputer({ cdp, until, evaluate, work, python, pid, m
       onDesktop({ container, name: target, instance, runDocker })
       return container
     }
-    assert.deepEqual(await evaluate("window.dsBotApp.computer.settings('inventory', [])"), [])
-    const startupBegan = performance.now()
-    await click(settings, 'Create desktop', '创建桌面')
-    await checkProgress(4, process.env.DS_BOT_PACKED_CREATE_PROGRESS_SCREENSHOT, true)
-    const startupAlert = `document.querySelector('.bt-computer-settings [role="alert"]')?.textContent?.trim()`
-    await until(`(${settingsFrame}) || Boolean(${startupAlert})`, 'the desktop creation result', 75_000)
     const container = await registerDesktop(name)
-    assert.ok(await evaluate(settingsFrame), await evaluate(startupAlert))
     assert.equal(await running(container), 'true', 'The setup guide must leave the new desktop running.')
-    console.log(`check-packed: setup created a running private desktop and rendered its first frame in ${Math.round((performance.now() - startupBegan) / 1000)}s`)
+    console.log('check-packed: setup automatically created a running private desktop, displayed percentages, and rendered its first frame')
     await capture(process.env.DS_BOT_PACKED_SETUP_SCREENSHOT)
     const xprop = (target, ...args) => backend.command(['exec', target, 'xprop', '-display', ':1', ...args], { timeout: 4000 })
     async function activeWindow(target) {
