@@ -176,6 +176,7 @@ export function createTeam() {
     setProviderKey: (provider, value) => after(call('provider-key', { provider, value })),
     addProvider: body => after(call('provider-add', body)),
     providerModels: body => call('provider-models', body),
+    setProviderImageInput: body => after(call('provider-image-input', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     openModels: () => actions.openSettings('models'),
     // Nothing else draws in the window: no shell panels, right sidebar, "@" menu or voice plugin.

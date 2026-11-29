@@ -3,6 +3,7 @@
 // all of it; a key only ever travels from these inputs to the host.
 import { createElement as h, useEffect, useState } from 'react'
 import { CheckIcon, TrashIcon } from './icons.js'
+import { Switch } from './bot-settings.js'
 import { KeyIcon, MaskedInput } from './secret-card.js'
 import { Segmented, SPRING_SHAPE } from './motion.js'
 import { hostText, t } from './i18n.js'
@@ -61,6 +62,7 @@ function ProviderRow({ provider, apply, actions, open, onToggle }) {
         h('div', { className: 'bt-provider-models' },
           shown.map(model => h('span', { key: model.ref, className: 'bt-tag', title: model.ref }, model.name)),
           provider.models.length > shown.length ? h('span', { className: 'bt-set-hint' }, t('and {count} more', { count: provider.models.length - shown.length })) : null)) : null,
+      provider.imageInput?.length ? h(ImageInputEditor, { provider, apply, actions }) : null,
       provider.removable ? h('div', { className: 'bt-secret-row-actions' },
         confirm
           ? [
@@ -69,6 +71,29 @@ function ProviderRow({ provider, apply, actions, open, onToggle }) {
               h('button', { key: 'yes', type: 'button', className: 'bt-soft bt-soft-sm bt-secret-danger', onClick: () => apply(actions.removeProvider(provider.id)) }, t('Remove')),
             ]
           : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-secret-danger', onClick: () => setConfirm(true) }, h(TrashIcon), t('Remove provider'))) : null) : null)
+}
+
+function ImageInputEditor({ provider, apply, actions }) {
+  const [selected, setSelected] = useState('')
+  const [saving, setSaving] = useState(false)
+  const model = provider.imageInput.find(item => item.id === selected) ?? provider.imageInput[0]
+  const setEnabled = async (enabled) => {
+    setSaving(true)
+    try {
+      await apply(actions.setProviderImageInput({ provider: provider.id, model: model.id, enabled }))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return h('div', { className: 'bt-secret-edit-block' },
+    h('div', { className: 'bt-secret-edit-label' }, t('Image input')),
+    h('div', { className: 'bt-secret-inline bt-provider-image-input' },
+      h('select', {
+        className: 'bt-input', 'aria-label': t('Model for image input'), value: model.id, disabled: saving,
+        onChange: event => setSelected(event.target.value),
+      }, provider.imageInput.map(item => h('option', { key: item.id, value: item.id }, item.name === item.id ? item.id : `${item.name} (${item.id})`))),
+      h(Switch, { label: t('Image input for {model}', { model: model.name }), on: model.enabled, disabled: saving, onChange: setEnabled })),
+    h('div', { className: 'bt-set-hint' }, t('Enable only if this provider accepts images for the selected model.')))
 }
 
 function KeyEditor({ provider, apply, actions }) {
@@ -180,6 +205,7 @@ export const PROVIDERS_CSS = `
 .bt-provider .bt-secret-field>svg,.bt-provider-form .bt-secret-field>svg{flex:none;color:var(--bt-ink-3)}
 .bt-provider-models{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .bt-provider-models .bt-tag{max-width:220px}
+.bt-provider-image-input select{flex:1;min-width:0}
 .bt-provider-add{gap:12px;animation:bt-q-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} backwards,bt-veil-in .2s ease-out backwards}
 .bt-provider-add .bt-seg{align-self:flex-start}
 .bt-provider-add .bt-seg button{flex:none;padding:0 14px;white-space:nowrap}

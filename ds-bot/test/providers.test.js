@@ -155,6 +155,39 @@ test('a custom API goes in with its endpoint, protocol and the models picked', a
   assert.deepEqual([row(view, 'relay').name, row(view, 'relay').custom, row(view, 'relay').removable], ['My relay', true, true])
 })
 
+test('image input is editable for an existing custom model without changing its route', async () => {
+  const relay = {
+    apiKeyEnv: 'RELAY_API_KEY', api: 'openai-completions', baseURL: 'https://relay.example/v1',
+    models: [{ id: 'text' }, { id: 'multimodal', maxTokens: 1234, reasoningEfforts: false }],
+  }
+  const { rt, store, writes } = dsh({ user: { providers: { relay } }, keys: { RELAY_API_KEY: 'fixture' } })
+  const body = { provider: 'relay', model: 'multimodal', enabled: true }
+  const choices = view => row(view, 'relay').imageInput
+  assert.deepEqual(choices(await rt.providersView()).map(model => [model.id, model.enabled]), [['text', false], ['multimodal', false]])
+  assert.deepEqual(choices(await rt.setProviderImageInput(body)).map(model => [model.id, model.enabled]), [['text', false], ['multimodal', true]])
+  assert.deepEqual(writes, [['llm-pi-ai', [{ op: 'set', path: ['providers', 'relay', 'models', '1', 'input'], value: ['text', 'image'] }]]])
+  const saved = rt.ctx.get('settings').describe().find(section => section.ns === 'llm-pi-ai').value.providers.relay
+  assert.deepEqual(saved, { ...relay, models: [relay.models[0], { ...relay.models[1], input: ['text', 'image'] }] })
+  assert.equal(store.RELAY_API_KEY, 'fixture')
+  await rt.setProviderImageInput(body)
+  assert.equal(writes.length, 1)
+  assert.equal(choices(await rt.setProviderImageInput({ ...body, enabled: false }))[1].enabled, false)
+})
+
+test('image input respects custom route defaults and rejects invalid targets', async () => {
+  const route = { defaultInput: ['text', 'image'], models: [{ id: 'first' }, { id: 'second', input: ['text'] }] }
+  const { rt, writes } = dsh({ base: { providers: { inherited: route } }, user: { providers: { relay: route, anthropic: {} } } })
+  const view = await rt.providersView()
+  assert.deepEqual(row(view, 'relay').imageInput.map(model => model.enabled), [true, false])
+  assert.equal(row(view, 'inherited').imageInput, undefined)
+  for (const [provider, model, enabled] of [['relay', 'missing', true], ['relay', 'first', 'true'], ['anthropic', 'claude-a', true], ['inherited', 'first', true]]) {
+    await assert.rejects(rt.setProviderImageInput({ provider, model, enabled }), { code: 'bot/invalid' })
+  }
+  assert.deepEqual(writes, [])
+  const next = await rt.setProviderImageInput({ provider: 'relay', model: 'first', enabled: false })
+  assert.deepEqual(row(next, 'relay').imageInput.map(model => model.enabled), [false, false])
+})
+
 test('a custom API is refused before anything is written when it cannot serve', async () => {
   const { rt, writes } = dsh()
   const custom = { custom: true, provider: 'relay', api: 'openai-completions', baseURL: 'https://relay.example/v1', models: ['m'] }
